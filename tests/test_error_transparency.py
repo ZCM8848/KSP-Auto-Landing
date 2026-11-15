@@ -11,8 +11,6 @@ from typing import Any
 
 import pytest
 
-from recovery.control import ApproachingModel, AutoPilot
-from recovery.control.local_attitude import max_acc_from_snapshot
 from recovery.guidance import (
     ControlledPredictor,
     ControlSegment,
@@ -22,7 +20,6 @@ from recovery.guidance import (
 from recovery.ksp import ConnectionManager
 from recovery.ksp.sampling import _beta_from_reference_force
 from recovery.specs import BodySpec
-from recovery.types import FlightState, Quaternion, Situation, TorquePair, Vector3
 from tests.fakes import FakeClient, FakeVessel
 
 # ---------------------------------------------------------------------------
@@ -127,77 +124,6 @@ def test_predict_rejects_nan_mass() -> None:
         _predictor().predict(
             (0.0, 0.0, 1000.0), (0.0, 0.0, 0.0), float("nan"), _coast(),
         )
-
-
-# ---------------------------------------------------------------------------
-# local_attitude.py: zero moment-of-inertia must raise, not produce inf sticks
-# ---------------------------------------------------------------------------
-
-
-def _snapshot(*, moi: tuple[float, float, float]) -> FlightState:
-    return FlightState(
-        ut=0.0, met=0.0,
-        position=Vector3(0.0, 0.0, 0.0),
-        velocity=Vector3(0.0, 0.0, 0.0),
-        velocity_surface=Vector3(0.0, 0.0, 0.0),
-        rotation=Quaternion(0.0, 0.0, 0.0, 1.0),
-        angular_velocity=Vector3(0.0, 0.0, 0.0),
-        altitude=0.0, surface_altitude=0.0,
-        mass=1.0, dry_mass=1.0,
-        thrust=0.0, available_thrust=0.0,
-        max_thrust=0.0, max_vacuum_thrust=0.0,
-        specific_impulse=0.0, max_acceleration=0.0, throttle=0.0,
-        situation=Situation.FLYING, loaded=True, packed=False, landed=False,
-        atmosphere_density=0.0, atmosphere_depth=0.0, frame=None,
-        direction=Vector3(0.0, 1.0, 0.0),
-        bottom_axis=Vector3(0.0, 0.0, 1.0),
-        moment_of_inertia=Vector3(*moi),
-        available_reaction_wheel_torque=TorquePair(
-            Vector3(1.0, 1.0, 1.0), Vector3(1.0, 1.0, 1.0)),
-        available_rcs_torque=TorquePair(
-            Vector3(0.0, 0.0, 0.0), Vector3(0.0, 0.0, 0.0)),
-        available_engine_torque=TorquePair(
-            Vector3(0.0, 0.0, 0.0), Vector3(0.0, 0.0, 0.0)),
-        available_control_surface_torque=TorquePair(
-            Vector3(0.0, 0.0, 0.0), Vector3(0.0, 0.0, 0.0)),
-    )
-
-
-def test_max_acc_rejects_zero_moi() -> None:
-    with pytest.raises(ValueError, match="strictly positive"):
-        max_acc_from_snapshot(_snapshot(moi=(0.0, 1000.0, 1000.0)))
-
-
-def test_max_acc_rejects_negative_moi() -> None:
-    with pytest.raises(ValueError, match="strictly positive"):
-        max_acc_from_snapshot(_snapshot(moi=(1000.0, -1.0, 1000.0)))
-
-
-# ---------------------------------------------------------------------------
-# auto_pilot.py / dynamics.py: non-positive settling_time / dt must raise
-# ---------------------------------------------------------------------------
-
-
-def test_auto_pilot_rejects_zero_settling_time() -> None:
-    with pytest.raises(ValueError, match="settling_time must be positive"):
-        AutoPilot(settling_time=0.0)
-
-
-def test_auto_pilot_rejects_negative_settling_time() -> None:
-    with pytest.raises(ValueError, match="settling_time must be positive"):
-        AutoPilot(settling_time=-1.0)
-
-
-def test_auto_pilot_update_config_rejects_zero_settling_time() -> None:
-    ap = AutoPilot(settling_time=0.5)
-    with pytest.raises(ValueError, match="settling_time must be positive"):
-        ap.update_config(settling_time=0.0)
-
-
-def test_approaching_model_rejects_non_positive_dt() -> None:
-    model = ApproachingModel(k=-1e-3, b=0.0, max_acc=1.0, max_spd=1.0)
-    with pytest.raises(ValueError, match="dt must be positive"):
-        model.next_acc(1.0, 0.0, 0.0)
 
 
 # ---------------------------------------------------------------------------

@@ -18,11 +18,11 @@ is forbidden.
   thread samples them at `telemetry_hz` and atomically copies them into a
   frozen snapshot (`FlightState`). The control loop reads snapshots — a pure
   in-memory read, µs-level, **zero network round-trips**.
-- **Writes**: the `VesselControls` gateway. Attitude has two paths: (1) the
-  server-side `AutoPilot` (pass `target_direction`, closed-loop, no per-tick
-  stick commands); (2) **local attitude control** (`LocalAttitudeController.step`
-  computes sticks each tick → `apply(roll/yaw/pitch)`). `throttle` etc. is one
-  RPC per setter.
+- **Writes**: the `VesselControls` gateway. Attitude is commanded server-side
+  through the kRPC `AutoPilot` (pass `target_direction` + optional `up` /
+  `roll_angle`, closed-loop, no per-tick stick commands). Raw stick inputs
+  (`roll`/`yaw`/`pitch`) are also available on `apply()` for external control
+  loops. `throttle` etc. is one RPC per setter.
 - **No loss of capability**: `VesselHandle.raw` / `VesselControls.raw` escape
   hatches reach the underlying kRPC objects.
 - Connection lifecycle is managed centrally by `ConnectionManager`, with an
@@ -293,54 +293,6 @@ controls.apply(
 
 After the switch `up` is always perpendicular to the nose (horizontal vs
 up), no singularity — roll accuracy is guaranteed through the terminal phase.
-
-## Local attitude control (`LocalAttitudeController`)
-
-`src/recovery/control/local_attitude.py` — a **pure client-side** attitude
-controller, an alternative to the server-side `AutoPilot`. It touches no kRPC:
-it consumes a `FlightState` snapshot + a target direction and produces raw
-sticks, which the caller writes via `VesselControls.apply(roll/yaw/pitch)`.
-The control law is **rate-agnostic** (fixed `settling_time`), so the loop
-frequency is owned entirely by the caller (the orchestration scheduler).
-
-### Data flow
-
-```
-guidance:  snapshot ──► target_dir (horizontal direction toward the target)
-control:   snapshot + target_dir ──► StickCommand(roll, yaw, pitch)   # pure, zero IO
-IO:        StickCommand ──► controls.apply(roll/yaw/pitch)            # write kRPC raw sticks
-```
-
-### API
-
-```python
-from recovery.control import LocalAttitudeController
-
-ctrl = LocalAttitudeController(settling_time=0.5, config_interval=0.5)
-
-s = b.snapshot()
-target_dir = (-mx / miss, -my / miss, 0.0)      # produced by guidance
-sticks = ctrl.step(s, target_dir)               # StickCommand(roll, yaw, pitch)
-b.controls.apply(roll=sticks.roll, yaw=sticks.yaw, pitch=sticks.pitch)
-
-# roll policy: roll_target=None (default) only damps the roll rate; a value locks it
-sticks = ctrl.step(s, target_dir, roll_target=0.0)
-```
-
-::: recovery.control.local_attitude.LocalAttitudeController
-::: recovery.control.local_attitude.StickCommand
-
-- Depends on snapshot fields `direction` / `bottom_axis` / `angular_velocity` /
-  `available_*_torque` / `moment_of_inertia` (all in the snapshot, zero-RPC reads).
-- Unlike the server-side `AutoPilot`, this controller outputs sticks each tick
-  (velocity profile + damping, `rot_flag=-1`); the `AutoPilot` closes a PID
-  loop on the server instead.
-
-The underlying legacy control law is fully typed and behaviour-locked:
-
-::: recovery.control.auto_pilot.AutoPilot
-::: recovery.control.dynamics.ApproachingModel
-::: recovery.control.pid.PID
 
 ## Exceptions
 
