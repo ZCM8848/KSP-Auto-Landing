@@ -216,6 +216,17 @@ class ControlledPredictor:
 
         r0 = np.asarray(position, dtype=float)
         v0 = np.asarray(velocity, dtype=float)
+        # Guard against corrupted/stale telemetry: a NaN in the initial state
+        # propagates through the numba kernel without raising (NaN comparisons
+        # are False), so the predictor would silently run to ``t_max`` and
+        # report ``hit=False`` — an opaque "no impact" instead of a clear
+        # "your inputs are broken".
+        if not np.isfinite(mass) or not (np.all(np.isfinite(r0)) and np.all(np.isfinite(v0))):
+            raise ValueError(
+                f"predict inputs must be finite: mass={mass}, "
+                f"position={tuple(r0)}, velocity={tuple(v0)}; non-finite "
+                f"values indicate stale or corrupted telemetry"
+            )
         use_dt = self._dt if dt is None else float(dt)
         use_tmax = self._t_max if t_max is None else float(t_max)
         if use_dt <= 0.0:

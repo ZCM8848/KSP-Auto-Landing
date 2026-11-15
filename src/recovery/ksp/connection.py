@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from typing import Any
 
@@ -19,6 +20,8 @@ from .exceptions import (
 )
 from .reference_frames import create_target_reference_frame
 from .telemetry import Telemetry
+
+logger = logging.getLogger(__name__)
 
 
 class KspConnection:
@@ -220,7 +223,15 @@ class KspConnection:
                 try:
                     self._controls.cut_thrust()
                 except Exception:
-                    pass
+                    # ``close`` must stay idempotent (it runs from ``atexit``
+                    # and the context-manager exit, often after the connection
+                    # has already died), so a failed cut_thrust is swallowed;
+                    # but it is logged so a safety-critical zero-throttle
+                    # failure is never silently lost.
+                    logger.warning(
+                        "cut_thrust failed during close of %r", self._name,
+                        exc_info=True,
+                    )
             if self._telemetry is not None:
                 self._telemetry.stop()
                 self._telemetry = None

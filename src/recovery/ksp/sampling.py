@@ -9,6 +9,7 @@ crosses into guidance.
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import Any
 
@@ -16,6 +17,8 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from ..specs import BodySpec, DragSpec
+
+logger = logging.getLogger(__name__)
 
 
 def sample_body_spec(
@@ -183,11 +186,20 @@ def _beta_from_reference_force(
     center = np.asarray(body.position(target_frame), dtype=float)
     cnorm = float(np.linalg.norm(center))
     if cnorm < 1e-9:
-        return float("inf")
+        raise ValueError(
+            "cannot estimate ballistic coefficient: the body centre is at the "
+            "target-frame origin (|center| < 1e-9), so 'up' is undefined; the "
+            "target reference frame is degenerate"
+        )
     up = -center / cnorm
     rho = float(body.density_at(ref_altitude))
     if rho <= 1e-12:
-        return float("inf")
+        raise ValueError(
+            f"cannot estimate ballistic coefficient: atmospheric density at "
+            f"ref_altitude={ref_altitude:g} m is {rho:g} kg/m^3 (near vacuum); "
+            f"lower beta_ref_altitude to a value inside the atmosphere, or "
+            f"pass manual_beta explicitly"
+        )
     sea_r = float(body.equatorial_radius)
     position = center + (sea_r + ref_altitude) * up
     velocity = -up * ref_speed
@@ -203,7 +215,12 @@ def _beta_from_reference_force(
     )
     drag_mag = float(np.dot(force, up))
     if drag_mag <= 1e-6:
-        return float("inf")
+        raise ValueError(
+            f"cannot estimate ballistic coefficient: the simulated drag force "
+            f"at ref_altitude={ref_altitude:g} m, ref_speed={ref_speed:g} m/s "
+            f"is {drag_mag:g} N (below the 1e-6 N floor); the vessel may have "
+            f"no drag model, or pass manual_beta explicitly"
+        )
     return mass * rho * ref_speed * ref_speed / (2.0 * drag_mag)
 
 

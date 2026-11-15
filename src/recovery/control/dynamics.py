@@ -43,6 +43,11 @@ class ApproachingModel:
 
     def next_acc(self, err: ScalarOrVec, v: ScalarOrVec, dt: float) -> ScalarOrVec:
         """Return the acceleration to track the velocity profile for *err*."""
+        if dt <= 0.0:
+            raise ValueError(
+                f"dt must be positive, got {dt}; a non-positive dt would "
+                f"divide by zero and produce inf stick commands"
+            )
         dist = float(np.linalg.norm(err))
         next_spd = self.spd_at_dist(dist)
         next_spd = min(next_spd, self.max_spd)

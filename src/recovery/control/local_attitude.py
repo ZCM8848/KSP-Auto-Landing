@@ -93,14 +93,26 @@ def max_acc_from_snapshot(s: FlightState) -> tuple[float, float, float]:
     Reproduces the legacy ``_ap_auto_config`` estimate: element-wise absolute
     of each source's negative-direction torque, summed and divided by the
     moment of inertia, then reordered to ``(roll, yaw, pitch)``.
+
+    Raises:
+        ValueError: if any moment-of-inertia component is non-positive.  A
+            zero MOI yields inf/nan stick commands and indicates the telemetry
+            stream has not produced real inertia data; fail loud rather than
+            silently corrupting the attitude command.
     """
+    moi = np.array(s.moment_of_inertia)
+    if not np.all(moi > 0.0):
+        raise ValueError(
+            f"moment_of_inertia must be strictly positive on all axes, got "
+            f"{tuple(s.moment_of_inertia)}; a zero/negative value means the "
+            f"telemetry stream has not produced real inertia data"
+        )
     torques = [
         np.abs(s.available_reaction_wheel_torque.negative),
         np.abs(s.available_rcs_torque.negative),
         np.abs(s.available_engine_torque.negative),
         np.abs(s.available_control_surface_torque.negative),
     ]
-    moi = np.array(s.moment_of_inertia)
     acc = (sum(torques) / moi).tolist()
     return (acc[1], acc[2], acc[0])
 

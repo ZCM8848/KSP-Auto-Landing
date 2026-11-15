@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import logging
 import threading
 from typing import Any
 
@@ -11,6 +12,8 @@ from .connection import KspConnection
 from .debug import DebugConnection
 from .exceptions import DuplicateBooster, InvalidState
 from .vessel import VesselHandle
+
+logger = logging.getLogger(__name__)
 
 
 class ConnectionManager:
@@ -225,6 +228,11 @@ class ConnectionManager:
         disengage autopilot.  Returns the ids of boosters that could not be
         aborted (their connection died mid-flight); already-closed boosters
         are skipped silently.
+
+        Any exception from a dead connection (``OSError`` socket errors,
+        ``krpc.error.RPCError``, etc.) is caught and recorded so a single
+        failing booster never aborts the loop before the remaining boosters
+        have been zeroed.
         """
         with self._lock:
             handles = list(self._boosters.items())
@@ -234,7 +242,12 @@ class ConnectionManager:
                 continue
             try:
                 handle.controls.cut_thrust()
-            except OSError:
+            except Exception:
+                logger.warning(
+                    "abort_all: cut_thrust failed for booster %r",
+                    booster_id,
+                    exc_info=True,
+                )
                 failed.append(booster_id)
         return failed
 

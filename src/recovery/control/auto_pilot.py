@@ -42,6 +42,10 @@ class AutoPilot:
         settling_time: float = 0.5,
         lock_accuracy_ratio: float = 0.85,
     ) -> None:
+        if settling_time <= 0.0:
+            raise ValueError(
+                f"settling_time must be positive, got {settling_time}"
+            )
         self.settling_time = settling_time
         self.dir_model = ApproachingModel(
             -1e-3, -100.0, 0.0, max_spd, accuracy, lock_accuracy_ratio
@@ -70,6 +74,10 @@ class AutoPilot:
         if max_acc is not None:
             self.update_max_acc(max_acc)
         if settling_time is not None:
+            if settling_time <= 0.0:
+                raise ValueError(
+                    f"settling_time must be positive, got {settling_time}"
+                )
             self.settling_time = settling_time
 
     @overload

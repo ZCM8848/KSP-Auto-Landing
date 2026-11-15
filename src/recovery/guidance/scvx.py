@@ -22,6 +22,7 @@ importing this module (and the ``guidance`` package) never requires it.
 
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 import time
@@ -33,6 +34,8 @@ import numpy as np
 from ..specs import BodySpec, DragSpec
 from ..types import FlightState, TorquePair
 from .plan import Plan
+
+logger = logging.getLogger(__name__)
 
 #: Standard gravity (m/s²): the Isp → mass-flow conversion constant.  A
 #: physical constant, not a vehicle property.
@@ -730,6 +733,11 @@ class DescentProblem:
         try:
             from openscvx.algorithms.history import unpack_multishot_V
         except Exception:  # pragma: no cover - only on an incompatible build
+            logger.warning(
+                "multishot plan unavailable: openscvx.algorithms.history could "
+                "not be imported; falling back to nodal iterate",
+                exc_info=True,
+            )
             return None
         history = getattr(self._problem, "history", None)
         v_history = getattr(history, "V_history", None)
@@ -752,6 +760,15 @@ class DescentProblem:
             )
             states, times = propagation.chronological()
         except Exception:  # pragma: no cover - defensive fallback
+            logger.warning(
+                "multishot plan unavailable: unpack_multishot_V failed "
+                "(V_history shape=%s, n_x=%d, n_u=%d); falling back to nodal "
+                "iterate",
+                getattr(V, "shape", "?"),
+                n_x,
+                n_u,
+                exc_info=True,
+            )
             return None
         if states.shape[0] < 2:
             return None
@@ -1858,6 +1875,15 @@ class ScvxSolveService:
 
     def _fail(self, state: _BoosterState, exc: BaseException) -> None:
         now = time.monotonic()
+        # The full traceback goes to the log; ``last_error`` keeps only the
+        # concise ``Type: msg`` form for the stats summary, so programmatic
+        # consumers stay small while operators can still diagnose the cause.
+        logger.error(
+            "SCvx solve failed for booster %r: %s",
+            state.booster_id,
+            exc,
+            exc_info=True,
+        )
         requeue: tuple[int, float, int, str] | None = None
         with self._lock:
             state.last_error = f"{type(exc).__name__}: {exc}"

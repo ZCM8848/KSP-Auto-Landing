@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Callable
 from typing import Any
 
 from ..types import FlightState, Quaternion, Situation, TorquePair, Vector3
+
+logger = logging.getLogger(__name__)
 
 
 def _torque_pair(value: Any) -> TorquePair:
@@ -160,9 +163,18 @@ class Telemetry:
         while not self._stop.is_set():
             try:
                 snapshot = self._build_snapshot()
-            except BaseException as exc:  # noqa: BLE001 - surface the failure
+            except Exception as exc:  # noqa: BLE001 - surface the failure
+                # Store for callers that poll ``last_error`` …
                 with self._lock:
                     self._error = exc
+                # … and log so the failure is visible even if nobody polls.
+                # ``Exception`` (not ``BaseException``) so that Ctrl-C /
+                # SystemExit still propagate and tear the process down.
+                logger.error(
+                    "telemetry thread terminating after build failure: %s",
+                    exc,
+                    exc_info=True,
+                )
                 self._stop.set()
                 return
             with self._lock:

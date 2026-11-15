@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import time
 
 from .perf import PROFILER
+
+logger = logging.getLogger(__name__)
 
 
 class FramePacer:
@@ -96,6 +99,15 @@ class FramePacer:
                 now = target
             dt = self.period if self._prev is None else now - self._prev
             if dt <= 0:
+                # A non-positive dt means the monotonic clock went backwards
+                # (NTP adjustment, or the previous tick was somehow in the
+                # future).  Fall back to the nominal period so downstream
+                # integrators never see a non-positive step — but surface it,
+                # because a clock that runs backwards is a real anomaly.
+                logger.warning(
+                    "FramePacer: non-positive dt=%g detected (clock moved "
+                    "backwards?); substituting period=%g", dt, self.period,
+                )
                 dt = self.period
             if self._max_dt is not None:
                 dt = min(dt, self._max_dt)
