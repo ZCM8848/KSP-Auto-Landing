@@ -1,0 +1,563 @@
+"""Live VTVL Grasshopper hop demo driven by G-FOLD MPC and CommandGuard.
+
+Connects to a running KSP + kRPC server through :class:`recovery.ConnectionManager`,
+arms the active engine(s) safely at zero throttle, and executes a complete
+constraint-compliant VTVL hop (vertical takeoff → lateral divert → apex hover
+→ powered descent → soft vertical touchdown) using
+:class:`recovery.guidance.GrasshopperMission`.
+
+Usage::
+
+    python scripts/vtvl_grasshopper.py
+    python scripts/vtvl_grasshopper.py --altitude 350 --divert-x 100 --log hop.csv
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import math
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from recovery import ConnectionManager, FlightState, FramePacer
+from recovery.guidance import (
+    FlightEnvelope,
+    GrasshopperConfig,
+    GrasshopperMission,
+    HopMode,
+    HopPhase,
+    PropulsionConstraints,
+    tilt_angle_deg,
+)
+
+
+def _wait_for_snapshot(
+    booster: Any, *, timeout: float = 10.0
+) -> FlightState:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        err = booster.telemetry_error
+        if err is not None:
+            raise RuntimeError(f"telemetry failed while waiting for snapshot: {err}")
+        snap = booster.snapshot()
+        if snap is not None:
+            return snap  # type: ignore[no-any-return]
+        time.sleep(0.02)
+    raise RuntimeError(f"no telemetry snapshot received within {timeout:.1f} s")
+
+
+class _AsyncDebugDrawer:
+    """Non-blocking background drawer so debug RPCs never stall the 50 Hz loop."""
+
+    def __init__(self, debug_proxy: Any) -> None:
+        self._debug = debug_proxy
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._plan_pts: np.ndarray | None = None
+        self._plan_dirty = False
+        self._trail_queue: list[tuple[float, float, float]] = []
+        self._last_trail_pt: tuple[float, float, float] | None = None
+        self._thread = threading.Thread(
+            target=self._run, name="vtvl-debug-draw", daemon=True
+        )
+
+    def start(self) -> None:
+        self._debug.reference_frame(frame_name="target", length=15.0)
+        self._thread.start()
+
+    def submit_plan(self, positions: np.ndarray) -> None:
+        # Downsample plan to <= 12 points to keep drawing lightweight.
+        n = positions.shape[0]
+        if n > 12:
+            idx = np.linspace(0, n - 1, 12, dtype=int)
+            pts = np.array(positions[idx], dtype=float)
+        else:
+            pts = np.array(positions, dtype=float)
+        with self._lock:
+            self._plan_pts = pts
+            self._plan_dirty = True
+
+    def submit_trail(self, point: tuple[float, float, float]) -> None:
+        with self._lock:
+            self._trail_queue.append(point)
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=1.5)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            plan_pts: np.ndarray | None = None
+            trail_pts: list[tuple[float, float, float]] = []
+            with self._lock:
+                if self._plan_dirty and self._plan_pts is not None:
+                    plan_pts = self._plan_pts
+                    self._plan_dirty = False
+                if self._trail_queue:
+                    trail_pts = self._trail_queue
+                    self._trail_queue = []
+            try:
+                if plan_pts is not None and len(plan_pts) >= 2:
+                    self._debug.trajectory(
+                        plan_pts,
+                        name="gfold_plan",
+                        frame_name="target",
+                        color=(0.0, 1.0, 0.3),
+                        thickness=0.35,
+                    )
+                for pt in trail_pts:
+                    if self._last_trail_pt is not None:
+                        self._debug.line(
+                            self._last_trail_pt,
+                            pt,
+                            frame_name="target",
+                            color=(0.2, 0.8, 1.0),
+                            thickness=0.25,
+                        )
+                    self._last_trail_pt = pt
+            except Exception:
+                return
+            time.sleep(0.1)
+
+
+def _horizontal_up_ref(state: FlightState) -> tuple[float, float, float]:
+    """Project the vessel dorsal axis onto the target horizontal plane.
+
+    Keeping ``up`` horizontal avoids the zenith gimbal-lock roll flip when the
+    rocket nose points straight up (+z).
+    """
+    dorsal = np.array(
+        [-state.bottom_axis.x, -state.bottom_axis.y, 0.0], dtype=float
+    )
+    norm = float(np.linalg.norm(dorsal))
+    if norm < 1e-6:
+        return (1.0, 0.0, 0.0)
+    unit = dorsal / norm
+    return (float(unit[0]), float(unit[1]), 0.0)
+
+
+def _arm_engines_safely(booster: Any, *, timeout: float = 3.0) -> FlightState:
+    """Activate existing engines at zero throttle without blind staging."""
+    booster.controls.apply(throttle=0.0)
+    engines = booster.raw.parts.engines
+    if not engines:
+        raise RuntimeError("vessel has no engine parts")
+    for eng in engines:
+        if not eng.active:
+            eng.active = True
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        snap = booster.snapshot()
+        if (
+            snap is not None
+            and (snap.available_thrust > 0.0 or snap.max_thrust > 0.0)
+            and snap.specific_impulse > 0.0
+        ):
+            return snap  # type: ignore[no-any-return]
+        time.sleep(0.02)
+    raise RuntimeError(
+        "engine armed, but available_thrust/specific_impulse stayed zero"
+    )
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Execute a constraint-compliant VTVL Grasshopper hop in KSP."
+    )
+    parser.add_argument("--vessel", default="VTVL", help="Target vessel name (default: VTVL)")
+    parser.add_argument("--altitude", type=float, default=350.0, help="Hop apex AGL (m)")
+    parser.add_argument("--divert-x", type=float, default=100.0, help="Divert target X (m)")
+    parser.add_argument("--divert-y", type=float, default=0.0, help="Divert target Y (m)")
+    parser.add_argument(
+        "--mode",
+        choices=("continuous", "coast_relight"),
+        default="continuous",
+        help="Propulsion profile (default: continuous)",
+    )
+    parser.add_argument(
+        "--min-throttle", type=float, default=0.40, help="Lower throttle limit (0..1)"
+    )
+    parser.add_argument(
+        "--max-throttle", type=float, default=0.95, help="Upper throttle limit (0..1)"
+    )
+    parser.add_argument(
+        "--max-tilt", type=float, default=15.0, help="Hard max body tilt from vertical (deg)"
+    )
+    parser.add_argument(
+        "--hover-time", type=float, default=3.0, help="Hover hold at divert apex (s)"
+    )
+    parser.add_argument("--hz", type=float, default=50.0, help="Control-loop rate (Hz)")
+    parser.add_argument(
+        "--max-flight-s", type=float, default=120.0, help="Safety timeout (s)"
+    )
+    parser.add_argument(
+        "--no-debug", action="store_true", help="Disable in-game debug trajectory drawing"
+    )
+    parser.add_argument(
+        "--log", type=Path, default=None, help="Optional CSV telemetry output path"
+    )
+    return parser
+
+
+def _print_report(
+    *,
+    mission: GrasshopperMission,
+    cfg: GrasshopperConfig,
+    stats: dict[str, Any],
+) -> None:
+    prop = cfg.propulsion
+    env = cfg.envelope
+    print("\n================ POST-FLIGHT COMPLIANCE REPORT ================")
+    print(f"Final phase        : {mission.phase.value}")
+    print(f"Final situation    : {stats['final_situation']}")
+    print(f"Parts intact       : {stats['final_parts']} / {stats['initial_parts']}")
+    print(f"Flight duration    : {stats['duration_s']:.2f} s")
+    print(f"Peak AGL           : {stats['peak_agl']:.2f} m (target {cfg.hop_altitude:.1f} m)")
+    print(
+        f"Max divert         : {stats['max_divert']:.2f} m "
+        f"(target {math.hypot(*cfg.divert_xy):.1f} m)"
+    )
+    print(f"Propellant burned  : {stats['fuel_burned']:.1f} kg")
+    print(f"Restarts used      : {mission.restarts_used} / {prop.max_restarts}")
+    print("--- Touchdown ---")
+    print(f"Horizontal miss    : {stats['td_miss']:.3f} m")
+    print(f"Vertical speed     : {stats['td_vz']:.3f} m/s (target {-env.touchdown_speed:.2f} m/s)")
+    print(f"Horizontal speed   : {stats['td_vh']:.3f} m/s")
+    print(f"Touchdown tilt     : {stats['td_tilt']:.3f} deg")
+    print("--- Constraints ---")
+    print(
+        f"Cmd throttle (lit) : [{stats['min_cmd_thr']:.4f}, {stats['max_cmd_thr']:.4f}] "
+        f"vs [{prop.min_throttle:.2f}, {prop.max_throttle:.2f}] "
+        f"(violations={stats['cmd_thr_violations']})"
+    )
+    print(
+        f"Meas throttle(stdy): [{stats['min_meas_thr']:.4f}, {stats['max_meas_thr']:.4f}]"
+    )
+    print(
+        f"Max cmd tilt       : {stats['max_cmd_tilt']:.2f} deg "
+        f"(limit {env.max_tilt_deg:.1f} deg, violations={stats['cmd_tilt_violations']})"
+    )
+    print(
+        f"Max body tilt meas : {stats['max_body_tilt']:.2f} deg "
+        f"(limit {env.max_tilt_deg:.1f} deg, violations={stats['body_tilt_violations']})"
+    )
+    print(f"Max angular rate   : {stats['max_ang_rate']:.2f} deg/s")
+    print("===============================================================\n")
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    prop = PropulsionConstraints(
+        min_throttle=args.min_throttle,
+        max_throttle=args.max_throttle,
+    )
+    env = FlightEnvelope(max_tilt_deg=args.max_tilt)
+    cfg = GrasshopperConfig(
+        mode=HopMode(args.mode),
+        hop_altitude=args.altitude,
+        divert_xy=(args.divert_x, args.divert_y),
+        hover_duration=args.hover_time,
+        propulsion=prop,
+        envelope=env,
+    )
+
+    csv_file: Any = None
+    csv_writer: Any = None
+    if args.log is not None:
+        args.log.parent.mkdir(parents=True, exist_ok=True)
+        csv_file = args.log.open("w", newline="", encoding="utf-8")
+        csv_writer = csv.writer(csv_file)
+        csv_writer.writerow(
+            [
+                "t",
+                "ut",
+                "phase",
+                "x",
+                "y",
+                "z",
+                "h_agl",
+                "vx",
+                "vy",
+                "vz",
+                "mass",
+                "thr_cmd",
+                "thr_meas",
+                "tilt_cmd_deg",
+                "tilt_meas_deg",
+                "ang_rate_deg_s",
+                "engine_lit",
+                "legs",
+                "plan_tgo",
+                "tilt_clamped",
+                "thr_clamped",
+                "slew_limited",
+                "solver_error",
+            ]
+        )
+
+    mission: GrasshopperMission | None = None
+    try:
+        with ConnectionManager(address="127.0.0.1", telemetry_hz=args.hz) as km:
+            b = km.add_booster("vtvl", args.vessel, control_hz=args.hz, telemetry_hz=args.hz)
+            surface_flight = b.raw.flight(b.raw.surface_reference_frame)
+            pad_lat = float(surface_flight.latitude)
+            pad_lon = float(surface_flight.longitude)
+            km.register_target("vtvl", lon=pad_lon, lat=pad_lat)
+            km.start()
+
+            s0 = _wait_for_snapshot(b)
+            frame = km.frame("vtvl", "target")
+            up_ref = _horizontal_up_ref(s0)
+            initial_parts = len(b.raw.parts.all)
+            initial_mass = float(s0.mass)
+
+            b.controls.target_smoothing_time = 0.12
+            b.controls.apply(
+                throttle=0.0,
+                target_direction=(0.0, 0.0, 1.0),
+                up=up_ref,
+                roll_angle=0.0,
+                reference_frame=frame,
+                rcs=True,
+                legs=True,
+            )
+
+            print(
+                f"Connected to {args.vessel!r} at lat={pad_lat:.6f}, lon={pad_lon:.6f}, "
+                f"mass={initial_mass:.1f} kg, up_ref={tuple(round(c, 3) for c in up_ref)}"
+            )
+            s_armed = _arm_engines_safely(b)
+            print(
+                f"Engine armed safely: avail_thrust={s_armed.available_thrust:.0f} N, "
+                f"Isp={s_armed.specific_impulse:.1f} s, "
+                f"TWR_sl={s_armed.available_thrust / (s_armed.mass * 9.80665):.3f}"
+            )
+
+            body_spec, drag_spec = b.sample_predictor_specs(mass=float(s_armed.mass))
+            print(
+                f"Sampled specs: body={b.raw.orbit.body.name}, "
+                f"g0={body_spec.surface_gravity:.4f} m/s^2, "
+                f"beta={drag_spec.ballistic_coefficient:.1f} kg/m^2, "
+                f"cd_area={drag_spec.cd_area}"
+            )
+
+            debug_enabled = not args.no_debug
+            drawer: _AsyncDebugDrawer | None = None
+            if debug_enabled:
+                km.enable_debug()
+                drawer = _AsyncDebugDrawer(b.debug)
+                drawer.start()
+
+            mission = GrasshopperMission(body_spec, drag_spec, config=cfg)
+            mission.start(s_armed)
+            # Give the background ascent solver a brief head start before liftoff.
+            deadline = time.monotonic() + 1.0
+            while (
+                mission._ascent.latest_plan() is None  # noqa: SLF001
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
+
+            pad_z = float(mission.pad_position[2])
+            pacer = FramePacer(hz=args.hz)
+            t0_wall = time.monotonic()
+            last_log_wall = -1.0
+            last_plan_draw_wall = -1.0
+            last_trail_wall = -1.0
+            last_phase: HopPhase | None = None
+
+            stats: dict[str, Any] = {
+                "initial_parts": initial_parts,
+                "final_parts": initial_parts,
+                "final_situation": s_armed.situation.value,
+                "duration_s": 0.0,
+                "peak_agl": 0.0,
+                "max_divert": 0.0,
+                "fuel_burned": 0.0,
+                "td_miss": float("nan"),
+                "td_vz": float("nan"),
+                "td_vh": float("nan"),
+                "td_tilt": float("nan"),
+                "min_cmd_thr": 1.0,
+                "max_cmd_thr": 0.0,
+                "min_meas_thr": 1.0,
+                "max_meas_thr": 0.0,
+                "cmd_thr_violations": 0,
+                "cmd_tilt_violations": 0,
+                "body_tilt_violations": 0,
+                "max_cmd_tilt": 0.0,
+                "max_body_tilt": 0.0,
+                "max_ang_rate": 0.0,
+            }
+            lit_since_wall: float | None = None
+            td_recorded = False
+
+            print(
+                f"\nLaunching {cfg.mode.value} hop: "
+                f"alt={cfg.hop_altitude:.0f} m, divert=({cfg.divert_xy[0]:.0f}, "
+                f"{cfg.divert_xy[1]:.0f}) m, throttle=[{prop.min_throttle:.2f}, "
+                f"{prop.max_throttle:.2f}], max_tilt={env.max_tilt_deg:.1f} deg"
+            )
+            try:
+                while True:
+                    dt = pacer.tick()
+                    now_wall = time.monotonic()
+                    t_elapsed = now_wall - t0_wall
+                    if t_elapsed > args.max_flight_s:
+                        raise RuntimeError(
+                            f"safety timeout exceeded ({args.max_flight_s:.0f} s) "
+                            f"in phase {mission.phase.value}"
+                        )
+                    tel_err = b.telemetry_error
+                    if tel_err is not None:
+                        raise RuntimeError(f"telemetry error: {tel_err}")
+                    s = b.snapshot()
+                    if s is None:
+                        continue
+
+                    cmd = mission.step(s, dt=dt)
+                    b.controls.apply(
+                        throttle=cmd.throttle,
+                        target_direction=cmd.nose,
+                        up=up_ref,
+                        roll_angle=0.0,
+                        reference_frame=frame,
+                        rcs=cmd.rcs,
+                        legs=cmd.legs,
+                    )
+
+                    h_agl = float(s.position.z) - pad_z
+                    divert = math.hypot(float(s.position.x), float(s.position.y))
+                    vh = math.hypot(float(s.velocity.x), float(s.velocity.y))
+                    body_tilt = tilt_angle_deg(s.direction)
+                    ang_rate = math.degrees(
+                        math.sqrt(
+                            s.angular_velocity.x**2
+                            + s.angular_velocity.y**2
+                            + s.angular_velocity.z**2
+                        )
+                    )
+                    plan_tgo = (
+                        float("nan")
+                        if cmd.active_plan is None
+                        else cmd.active_plan.duration - max(s.ut - cmd.active_plan.t0_ut, 0.0)
+                    )
+
+                    stats["peak_agl"] = max(stats["peak_agl"], h_agl)
+                    stats["max_divert"] = max(stats["max_divert"], divert)
+                    stats["max_cmd_tilt"] = max(stats["max_cmd_tilt"], cmd.guarded.tilt_deg)
+                    stats["max_body_tilt"] = max(stats["max_body_tilt"], body_tilt)
+                    stats["max_ang_rate"] = max(stats["max_ang_rate"], ang_rate)
+
+                    if cmd.guarded.tilt_deg > env.max_tilt_deg + 1e-6:
+                        stats["cmd_tilt_violations"] += 1
+                    if body_tilt > env.max_tilt_deg:
+                        stats["body_tilt_violations"] += 1
+
+                    if cmd.engine_lit:
+                        stats["min_cmd_thr"] = min(stats["min_cmd_thr"], cmd.throttle)
+                        stats["max_cmd_thr"] = max(stats["max_cmd_thr"], cmd.throttle)
+                        if (
+                            cmd.throttle < prop.min_throttle - 1e-6
+                            or cmd.throttle > prop.max_throttle + 1e-6
+                        ):
+                            stats["cmd_thr_violations"] += 1
+                        if lit_since_wall is None:
+                            lit_since_wall = now_wall
+                        elif now_wall - lit_since_wall > 0.35:
+                            stats["min_meas_thr"] = min(stats["min_meas_thr"], float(s.throttle))
+                            stats["max_meas_thr"] = max(stats["max_meas_thr"], float(s.throttle))
+                    else:
+                        lit_since_wall = None
+
+                    if (
+                        not td_recorded
+                        and cmd.phase == HopPhase.SETTLE
+                    ):
+                        td_recorded = True
+                        stats["td_miss"] = divert
+                        stats["td_vz"] = float(s.velocity.z)
+                        stats["td_vh"] = vh
+                        stats["td_tilt"] = body_tilt
+
+                    if csv_writer is not None:
+                        csv_writer.writerow(
+                            [
+                                f"{t_elapsed:.3f}",
+                                f"{s.ut:.3f}",
+                                cmd.phase.value,
+                                f"{s.position.x:.3f}",
+                                f"{s.position.y:.3f}",
+                                f"{s.position.z:.3f}",
+                                f"{h_agl:.3f}",
+                                f"{s.velocity.x:.3f}",
+                                f"{s.velocity.y:.3f}",
+                                f"{s.velocity.z:.3f}",
+                                f"{s.mass:.2f}",
+                                f"{cmd.throttle:.4f}",
+                                f"{s.throttle:.4f}",
+                                f"{cmd.guarded.tilt_deg:.3f}",
+                                f"{body_tilt:.3f}",
+                                f"{ang_rate:.3f}",
+                                int(cmd.engine_lit),
+                                -1 if cmd.legs is None else int(cmd.legs),
+                                f"{plan_tgo:.2f}" if math.isfinite(plan_tgo) else "",
+                                int(cmd.guarded.tilt_clamped),
+                                int(cmd.guarded.throttle_clamped),
+                                int(cmd.guarded.slew_limited),
+                                cmd.solver_error or "",
+                            ]
+                        )
+
+                    if cmd.phase != last_phase or now_wall - last_log_wall >= 1.0:
+                        tgo_s = f"{plan_tgo:4.1f}s" if math.isfinite(plan_tgo) else "   - "
+                        print(
+                            f"[{t_elapsed:5.1f}s] {cmd.phase.value:18s} "
+                            f"h={h_agl:6.1f}m xy=({s.position.x:5.1f},{s.position.y:5.1f}) "
+                            f"vz={s.velocity.z:5.1f} vh={vh:4.1f} "
+                            f"thr={cmd.throttle:.2f}/{s.throttle:.2f} "
+                            f"tilt={cmd.guarded.tilt_deg:4.1f}/{body_tilt:4.1f}deg "
+                            f"tgo={tgo_s}"
+                            + (f" ERR={cmd.solver_error}" if cmd.solver_error else ""),
+                            flush=True,
+                        )
+                        last_phase = cmd.phase
+                        last_log_wall = now_wall
+
+                    if drawer is not None and now_wall - last_plan_draw_wall >= 0.5:
+                        if cmd.active_plan is not None:
+                            drawer.submit_plan(cmd.active_plan.positions)
+                        last_plan_draw_wall = now_wall
+                    if drawer is not None and now_wall - last_trail_wall >= 0.5:
+                        drawer.submit_trail(
+                            (float(s.position.x), float(s.position.y), float(s.position.z))
+                        )
+                        last_trail_wall = now_wall
+
+                    if cmd.done:
+                        stats["duration_s"] = t_elapsed
+                        stats["fuel_burned"] = max(initial_mass - float(s.mass), 0.0)
+                        stats["final_situation"] = s.situation.value
+                        stats["final_parts"] = len(b.raw.parts.all)
+                        break
+            finally:
+                if drawer is not None:
+                    drawer.stop()
+                if mission is not None:
+                    mission.close()
+                km.abort_all()
+
+        _print_report(mission=mission, cfg=cfg, stats=stats)
+        return 0 if mission.phase == HopPhase.COMPLETE else 1
+    finally:
+        if csv_file is not None:
+            csv_file.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
