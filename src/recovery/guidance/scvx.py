@@ -138,10 +138,13 @@ class ScvxConfig:
     Real engines cannot hold an arbitrarily small throttle: below the minimum
     they either cut off or run rough.  ``0`` keeps the original continuous
     ``[0, T_max]`` model; a positive value bounds the 6-DOF scalar thrust
-    control to ``[min_throttle * T_max, T_max]`` (the engine never shuts down
-    inside that horizon).  The 3-DOF builder ignores this knob, because its
-    point-mass plan is allowed to coast.
+    control to ``[min_throttle * T_max, max_throttle * T_max]`` (the engine
+    never shuts down inside that horizon).  The 3-DOF builder ignores the
+    lower bound, because its point-mass plan is allowed to coast.
     """
+
+    max_throttle: float = 1.0
+    """Maximum throttle fraction enforced on the OCP thrust magnitude."""
 
     multishot_plan: bool = False
     """Publish the multishot propagation as the plan (default: nodal iterate).
@@ -957,6 +960,12 @@ def build_descent_problem(
     if n < 3:
         raise ValueError(f"config.n must be >= 3, got {n}")
 
+    if not 0.0 <= config.min_throttle < config.max_throttle <= 1.0:
+        raise ValueError(
+            "require 0.0 <= config.min_throttle < config.max_throttle <= 1.0, "
+            f"got min={config.min_throttle}, max={config.max_throttle}"
+        )
+
     p0 = np.asarray(state.position, dtype=float)
     v0 = np.asarray(state.velocity, dtype=float)
     m0 = float(state.mass)
@@ -980,7 +989,8 @@ def build_descent_problem(
         1.0 + config.bounds_margin
     )
     t_go = max(t_impact, config.horizon_min)
-    lateral_authority = float(engine.available_thrust) / m0
+    t_cap = float(engine.available_thrust) * float(config.max_throttle)
+    lateral_authority = t_cap / m0
     if config.pointing_constraint:
         lateral_authority *= float(np.sin(np.radians(config.max_tilt_deg)))
     xy_limit = max(
@@ -1026,14 +1036,14 @@ def build_descent_problem(
     mass.guess = np.full((n, 1), m0)
 
     thrust = ox.Control("thrust", shape=(3,))
-    thrust.min = -t_max * np.ones(3)
-    thrust.max = t_max * np.ones(3)
-    thrust.scaling_min = -config.thrust_scaling * t_max * np.ones(3)
-    thrust.scaling_max = config.thrust_scaling * t_max * np.ones(3)
-    thrust.guess = np.tile(np.array([0.0, 0.0, min(m0 * g_local, t_max)]), (n, 1))
+    thrust.min = -t_cap * np.ones(3)
+    thrust.max = t_cap * np.ones(3)
+    thrust.scaling_min = -config.thrust_scaling * t_cap * np.ones(3)
+    thrust.scaling_max = config.thrust_scaling * t_cap * np.ones(3)
+    thrust.guess = np.tile(np.array([0.0, 0.0, min(m0 * g_local, t_cap)]), (n, 1))
 
     # --- parameters (updated between solves without recompiling) ------------
-    thrust_max = ox.Parameter("thrust_max", value=t_max)
+    thrust_max = ox.Parameter("thrust_max", value=float(engine.available_thrust))
     isp = ox.Parameter("isp", value=float(engine.isp))
     accel_bias = ox.Parameter("accel_bias", shape=(3,), value=np.zeros(3))
 
@@ -1081,7 +1091,8 @@ def build_descent_problem(
     # stay well conditioned regardless of vehicle size.
     scaled_thrust = thrust / thrust_max
     thrust_sq = ox.Sum(scaled_thrust * scaled_thrust)
-    constraints.append(ox.ctcs(thrust_sq <= 1.0, idx=1))
+    max_thr = float(config.max_throttle)
+    constraints.append(ox.ctcs(thrust_sq <= max_thr * max_thr, idx=1))
     if config.pointing_constraint:
         cos_tilt = float(np.cos(np.radians(config.max_tilt_deg)))
         constraints.append(ox.ctcs(0.0 <= thrust[2], idx=2))
@@ -1182,9 +1193,10 @@ def build_six_dof_problem(
     n = int(config.n)
     if n < 3:
         raise ValueError(f"config.n must be >= 3, got {n}")
-    if not 0.0 <= config.min_throttle < 1.0:
+    if not 0.0 <= config.min_throttle < config.max_throttle <= 1.0:
         raise ValueError(
-            f"config.min_throttle must be in [0, 1), got {config.min_throttle}"
+            "require 0.0 <= config.min_throttle < config.max_throttle <= 1.0, "
+            f"got min={config.min_throttle}, max={config.max_throttle}"
         )
 
     p0 = np.asarray(state.position, dtype=float)
@@ -1220,8 +1232,8 @@ def build_six_dof_problem(
     v_limit = (float(np.max(np.abs(v0))) + g_local * horizon_max) * (
         1.0 + config.velocity_margin
     )
-    t_max = float(engine.available_thrust)
-    t_min = config.min_throttle * t_max
+    t_max = float(engine.available_thrust) * float(config.max_throttle)
+    t_min = config.min_throttle * float(engine.available_thrust)
     inertia = np.asarray(attitude.inertia, dtype=float)
     torque_limit = np.asarray(attitude.max_torque, dtype=float)
 
@@ -1311,7 +1323,7 @@ def build_six_dof_problem(
     torque.scaling_max = config.thrust_scaling * torque_limit
     torque.guess = np.zeros((n, 3))
 
-    thrust_max = ox.Parameter("thrust_max", value=t_max)
+    thrust_max = ox.Parameter("thrust_max", value=float(engine.available_thrust))
     isp = ox.Parameter("isp", value=float(engine.isp))
     accel_bias = ox.Parameter("accel_bias", shape=(3,), value=np.zeros(3))
     inertia_param = ox.Parameter("inertia", shape=(3,), value=inertia)
@@ -1435,8 +1447,8 @@ def build_six_dof_problem(
         constraints.append(ox.ctcs(thrust[0] <= 1.0, idx=1))
         constraints.append(ox.ctcs(0.0 <= thrust[0], idx=1))
     else:
-        constraints.append(ox.ctcs(thrust[0] <= thrust_max, idx=1))
-        constraints.append(ox.ctcs(0.0 <= thrust[0], idx=1))
+        constraints.append(ox.ctcs(thrust[0] <= config.max_throttle * thrust_max, idx=1))
+        constraints.append(ox.ctcs(config.min_throttle * thrust_max <= thrust[0], idx=1))
     constraints.append(ox.ctcs(-torque_max_param <= torque, idx=1))
     constraints.append(ox.ctcs(torque <= torque_max_param, idx=1))
 

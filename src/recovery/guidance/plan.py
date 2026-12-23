@@ -289,10 +289,15 @@ class PlanExecutor:
             hold it.  Set it from the vehicle data when applicable.
     """
 
-    def __init__(self, *, min_throttle: float = 0.0) -> None:
+    def __init__(self, *, min_throttle: float = 0.0, max_throttle: float = 1.0) -> None:
         if not 0.0 <= min_throttle <= 1.0:
             raise ValueError(f"min_throttle must be in [0, 1], got {min_throttle}")
+        if not min_throttle <= max_throttle <= 1.0:
+            raise ValueError(
+                f"max_throttle must be in [{min_throttle}, 1], got {max_throttle}"
+            )
         self._min_throttle = float(min_throttle)
+        self._max_throttle = float(max_throttle)
 
     def command(
         self,
@@ -319,7 +324,7 @@ class PlanExecutor:
         if magnitude <= THRUST_EPS or available_thrust <= 0.0:
             return GuidanceCommand(0.0, coast_nose, (0.0, 0.0, 0.0), "coast")
 
-        throttle = min(magnitude / float(available_thrust), 1.0)
+        throttle = min(magnitude / float(available_thrust), self._max_throttle)
         if throttle < self._min_throttle:
             return GuidanceCommand(0.0, coast_nose, (0.0, 0.0, 0.0), "min-throttle-cutoff")
 

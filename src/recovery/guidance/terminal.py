@@ -58,6 +58,12 @@ class PolynomialConfig:
     braking and an upright touchdown take priority.
     """
 
+    min_throttle: float = 0.0
+    """Lower throttle bound enforced while the engine is burning."""
+
+    max_throttle: float = 1.0
+    """Upper throttle bound enforced while the engine is burning."""
+
 
 class PolynomialTerminalGuidance:
     """Cubic terminal guidance to a position/velocity target.
@@ -161,8 +167,13 @@ class PolynomialTerminalGuidance:
             )
 
         unit = accel_thrust / magnitude
-        throttle = min(mass * magnitude / float(available_thrust), 1.0)
-        force = tuple(float(component) * mass for component in accel_thrust)
+        throttle_raw = mass * magnitude / float(available_thrust)
+        throttle = min(
+            max(throttle_raw, self._config.min_throttle),
+            self._config.max_throttle,
+        )
+        applied_mag = throttle * float(available_thrust)
+        force = tuple(float(component) * applied_mag for component in unit)
         return GuidanceCommand(
             throttle=throttle,
             nose=(float(unit[0]), float(unit[1]), float(unit[2])),

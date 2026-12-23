@@ -1,6 +1,14 @@
 """Guidance algorithms: trajectory prediction, aero models, TOF-Net."""
 
 from .aerodynamics import LiftDragModel, LiftTableModel
+from .constraints import (
+    CommandGuard,
+    FlightEnvelope,
+    GuardedCommand,
+    PropulsionConstraints,
+    allocate_accel,
+    tilt_angle_deg,
+)
 from .control import (
     BrakeToThrottle,
     ConstantThrottle,
@@ -17,6 +25,16 @@ from .control import (
 )
 from .controlled import ControlledPredictor, ImpactResult, Trajectory
 from .correction import Correction, TerminalCorrector
+from .gfold import GfoldConfig, GfoldPlanner, GfoldSolution, GfoldSolver
+from .grasshopper import (
+    GrasshopperConfig,
+    GrasshopperMission,
+    HopMode,
+    HopPhase,
+    HoverController,
+    MissionCommand,
+    TerminalTouchdownController,
+)
 from .plan import GuidanceCommand, Plan, PlanExecutor, TerminalTarget, plan_to_virtual_control
 from .scvx import (
     AttitudeModel,
@@ -42,6 +60,7 @@ from .tracking import (
 __all__ = [
     "AttitudeModel",
     "BrakeToThrottle",
+    "CommandGuard",
     "ConstantThrottle",
     "ControlSegment",
     "ControlledPredictor",
@@ -49,10 +68,22 @@ __all__ = [
     "DescentProblem",
     "EngineModel",
     "FixedNose",
+    "FlightEnvelope",
+    "GfoldConfig",
+    "GfoldPlanner",
+    "GfoldSolution",
+    "GfoldSolver",
+    "GrasshopperConfig",
+    "GrasshopperMission",
+    "GuardedCommand",
     "GuidanceCommand",
+    "HopMode",
+    "HopPhase",
+    "HoverController",
     "ImpactResult",
     "LiftDragModel",
     "LiftTableModel",
+    "MissionCommand",
     "NoseRule",
     "Plan",
     "PlanExecutor",
@@ -60,6 +91,7 @@ __all__ = [
     "PlanTracker",
     "PolynomialConfig",
     "PolynomialTerminalGuidance",
+    "PropulsionConstraints",
     "RetrogradeNose",
     "ScvxConfig",
     "ScvxPlanner",
@@ -67,6 +99,7 @@ __all__ = [
     "SolveStats",
     "TerminalCorrector",
     "TerminalTarget",
+    "TerminalTouchdownController",
     "TofFeatureParams",
     "TofPredictor",
     "TrackingConfig",
@@ -77,10 +110,12 @@ __all__ = [
     "TriggerKind",
     "UpNose",
     "VirtualControl",
+    "allocate_accel",
     "build_descent_problem",
     "build_six_dof_problem",
     "features_of",
     "plan_is_usable",
     "plan_thrust",
     "plan_to_virtual_control",
+    "tilt_angle_deg",
 ]

@@ -38,6 +38,9 @@ class TrackingConfig:
     min_throttle: float = 0.40
     """Engine lower throttle limit."""
 
+    max_throttle: float = 1.0
+    """Engine upper throttle limit."""
+
     kp_position: float = 0.20
     """Position-error gain (1/s²)."""
 
@@ -154,11 +157,12 @@ def plan_thrust(
     planned_fraction = planned_magnitude / capability if capability > 0.0 else 0.0
 
     axes = plan.attitude_axes(elapsed)
-    plan_nose = (
-        _unit(np.asarray(axes[0], dtype=float))
-        if axes is not None
-        else np.array([0.0, 0.0, 1.0], dtype=float)
-    )
+    if axes is not None:
+        plan_nose = _unit(np.asarray(axes[0], dtype=float))
+    elif planned_magnitude > 1e-9:
+        plan_nose = feedforward / planned_magnitude
+    else:
+        plan_nose = np.array([0.0, 0.0, 1.0], dtype=float)
 
     # A relative threshold above the sigmoid gate tail, plus hysteresis once
     # the engine is actually lit: do not fall back to a 0/40 % limit cycle
@@ -209,7 +213,7 @@ def plan_thrust(
 
     magnitude = min(
         max(magnitude, config.min_throttle * capability),
-        capability,
+        config.max_throttle * capability,
     )
     return PlanThrust(
         throttle=magnitude / capability,
