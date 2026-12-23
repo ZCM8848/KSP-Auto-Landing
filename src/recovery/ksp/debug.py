@@ -14,6 +14,7 @@ from typing import Any
 import krpc
 import numpy as np
 
+from .connection import connect_krpc
 from .exceptions import TargetNotRegistered, VesselNotFound
 from .reference_frames import create_target_reference_frame
 
@@ -41,8 +42,12 @@ class DebugConnection:
     """
 
     def __init__(self, *, name: str, address: str, rpc_port: int, stream_port: int) -> None:
-        self._client = krpc.connect(
-            name=name, address=address, rpc_port=rpc_port, stream_port=stream_port
+        self._client = connect_krpc(
+            krpc.connect,
+            name=name,
+            address=address,
+            rpc_port=rpc_port,
+            stream_port=stream_port,
         )
         self._closed = False
         self._close_lock = threading.Lock()

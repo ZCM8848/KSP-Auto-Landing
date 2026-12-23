@@ -213,3 +213,54 @@ def test_abort_all_returns_failed_ids(monkeypatch: pytest.MonkeyPatch) -> None:
     handle_b.controls.cut_thrust = boom  # type: ignore[method-assign]
     assert km.abort_all() == ["b2"]
     km.close()
+
+
+def test_connect_krpc_v08_and_legacy_signatures() -> None:
+    """connect_krpc adapts to both kRPC >= 0.8 (port) and legacy (rpc/stream)."""
+    from recovery.ksp.connection import connect_krpc
+
+    seen: list[dict[str, object]] = []
+
+    def v08_connect(
+        name: str | None = None, address: str = "127.0.0.1", port: int = 50000
+    ) -> str:
+        seen.append({"name": name, "address": address, "port": port})
+        return "v08"
+
+    def legacy_connect(
+        name: str | None = None,
+        address: str = "127.0.0.1",
+        rpc_port: int = 50000,
+        stream_port: int = 50001,
+    ) -> str:
+        seen.append(
+            {
+                "name": name,
+                "address": address,
+                "rpc_port": rpc_port,
+                "stream_port": stream_port,
+            }
+        )
+        return "legacy"
+
+    assert (
+        connect_krpc(
+            v08_connect, name="b1", address="127.0.0.1", rpc_port=50000, stream_port=50001
+        )
+        == "v08"
+    )
+    assert (
+        connect_krpc(
+            legacy_connect, name="b1", address="127.0.0.1", rpc_port=50000, stream_port=50001
+        )
+        == "legacy"
+    )
+    assert seen == [
+        {"name": "b1", "address": "127.0.0.1", "port": 50000},
+        {
+            "name": "b1",
+            "address": "127.0.0.1",
+            "rpc_port": 50000,
+            "stream_port": 50001,
+        },
+    ]

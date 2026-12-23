@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
+from collections.abc import Callable
 from typing import Any
 
 import krpc
@@ -22,6 +24,29 @@ from .reference_frames import create_target_reference_frame
 from .telemetry import Telemetry
 
 logger = logging.getLogger(__name__)
+
+
+def connect_krpc(
+    connect_fn: Callable[..., Any],
+    *,
+    name: str,
+    address: str,
+    rpc_port: int,
+    stream_port: int,
+) -> Any:
+    """Call *connect_fn* using either the kRPC >= 0.8 or legacy signature.
+
+    kRPC 0.8 consolidated RPC and streaming onto a single ``port`` parameter
+    and removed ``rpc_port`` / ``stream_port``.  Test fakes (e.g.
+    ``lambda **kw: client``) and kRPC <= 0.7 continue to receive
+    ``rpc_port`` and ``stream_port``.
+    """
+    params = inspect.signature(connect_fn).parameters
+    if "port" in params and "rpc_port" not in params:
+        return connect_fn(name=name, address=address, port=rpc_port)
+    return connect_fn(
+        name=name, address=address, rpc_port=rpc_port, stream_port=stream_port
+    )
 
 
 class KspConnection:
@@ -49,8 +74,12 @@ class KspConnection:
         stream_port: int = 50001,
         telemetry_hz: float = 20.0,
     ) -> None:
-        self._client = krpc.connect(
-            name=name, address=address, rpc_port=rpc_port, stream_port=stream_port
+        self._client = connect_krpc(
+            krpc.connect,
+            name=name,
+            address=address,
+            rpc_port=rpc_port,
+            stream_port=stream_port,
         )
         self._name = name
         self._telemetry_hz = telemetry_hz
