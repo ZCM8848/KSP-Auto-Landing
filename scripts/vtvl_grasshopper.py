@@ -386,24 +386,26 @@ def main(argv: list[str] | None = None) -> int:
             body_ref = b.body_spec
             g_ref = max(body_ref.surface_gravity, 0.1)
             atmo_depth = float(b.raw.orbit.body.atmosphere_depth)
-            beta_ref_alt = min(
-                max(0.5 * base_cfg.hop_altitude, 100.0),
-                0.25 * atmo_depth if atmo_depth > 0.0 else 5000.0,
-            )
-            v_char = math.sqrt(2.0 * g_ref * base_cfg.hop_altitude)
-            beta_ref_speed = min(max(0.55 * v_char, 30.0), 250.0)
-            body_spec, drag_spec = b.sample_predictor_specs(
-                mass=float(s_armed.mass),
-                beta_ref_altitude=beta_ref_alt,
-                beta_ref_speed=beta_ref_speed,
-            )
             caps_init = VehicleCapabilities.from_state(
-                body_spec,
+                body_ref,
                 s_armed,
                 prop,
                 env,
                 throttle_margin=base_cfg.throttle_margin,
                 powered_pitch_torque_nm=powered_torque,
+            )
+            a_up_est = max(0.80 * caps_init.a_brake_plan, 0.25 * g_ref)
+            dh_coast_est = base_cfg.hop_altitude * a_up_est / (g_ref + a_up_est)
+            v_meco_est = math.sqrt(2.0 * g_ref * dh_coast_est)
+            beta_ref_alt = min(
+                max(0.5 * base_cfg.hop_altitude, 100.0),
+                0.25 * atmo_depth if atmo_depth > 0.0 else 5000.0,
+            )
+            beta_ref_speed = min(max(0.75 * v_meco_est, 30.0), 250.0)
+            body_spec, drag_spec = b.sample_predictor_specs(
+                mass=float(s_armed.mass),
+                beta_ref_altitude=beta_ref_alt,
+                beta_ref_speed=beta_ref_speed,
             )
             b.controls.target_smoothing_time = caps_init.autopilot_smoothing_s
             cfg = GrasshopperConfig(

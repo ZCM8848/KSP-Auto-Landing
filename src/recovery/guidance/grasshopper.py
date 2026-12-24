@@ -1751,6 +1751,7 @@ class GrasshopperMission:
             elif h_agl <= self._derived.h_gate or (
                 rem <= 0.25 and h_agl <= 1.15 * self._derived.h_gate
             ):
+                self._refresh_gate_for_mass(state)
                 self._phase = HopPhase.TERMINAL_TOUCHDOWN
                 self._contact_start_ut = None
 
