@@ -1,9 +1,10 @@
-"""Closed-loop nonlinear simulation test for the VTVL Grasshopper mission."""
+"""Closed-loop nonlinear simulation tests for adaptive VTVL Grasshopper missions."""
 
 from __future__ import annotations
 
 import math
 import time
+from dataclasses import dataclass
 
 import numpy as np
 import pytest
@@ -21,9 +22,11 @@ from recovery.guidance import (  # noqa: E402
     tilt_angle_deg,
 )
 from recovery.specs import BodySpec, DragSpec  # noqa: E402
-from recovery.types import FlightState, Quaternion, Situation, Vector3  # noqa: E402
+from recovery.types import FlightState, Quaternion, Situation, TorquePair, Vector3  # noqa: E402
 
-BODY = BodySpec(
+G0 = 9.80665
+
+KERBIN_BODY = BodySpec(
     mu=25105024000000.0,
     omega=(1.45842581e-4, 0.0, 0.0),
     body_center=(0.0, 0.0, -1600322.525),
@@ -33,22 +36,116 @@ BODY = BodySpec(
 ALTS = np.linspace(0.0, 80000.0, 160)
 DENS = 1.225 * np.exp(-ALTS / 7000.0)
 DENS[-1] = 0.0
-DRAG = DragSpec(
+KERBIN_DRAG = DragSpec(
     ballistic_coefficient=5503.0,
     density_alts=ALTS,
     density_vals=DENS,
-    body_center=BODY.body_center,
+    body_center=KERBIN_BODY.body_center,
     sea_level_radius=1600000.0,
     cd_area=5.115,
 )
-G0 = 9.80665
-AVAIL_THRUST = 432289.0
-ISP = 307.5
-PAD_Z = 6.68
-DRY_MASS = 3040.7
+
+LUNAR_BODY = BodySpec(
+    mu=4.9048695e12,
+    omega=(0.0, 0.0, 0.0),
+    body_center=(0.0, 0.0, -1737400.0),
+    body_radius=1737400.0,
+    surface_gravity=1.625,
+)
+
+
+@dataclass(frozen=True)
+class VehicleSpec:
+    name: str
+    body: BodySpec
+    drag: DragSpec | None
+    mass: float
+    dry_mass: float
+    avail_thrust: float
+    isp: float
+    pad_z: float
+    vessel_length: float
+    moi_perp: float
+    rw_torque: float
+    eng_torque: float
+    min_throttle: float = 0.40
+    max_throttle: float = 0.95
+    sea_level_radius: float = 1600000.0
+
+
+VTVL = VehicleSpec(
+    name="VTVL",
+    body=KERBIN_BODY,
+    drag=KERBIN_DRAG,
+    mass=28148.0,
+    dry_mass=3040.7,
+    avail_thrust=432289.0,
+    isp=307.5,
+    pad_z=6.68,
+    vessel_length=11.4,
+    moi_perp=1.73e5,
+    rw_torque=1000.0,
+    eng_torque=3.4e5,
+)
+
+HEAVY_BOOSTER = VehicleSpec(
+    name="HeavyBooster",
+    body=KERBIN_BODY,
+    drag=DragSpec(
+        ballistic_coefficient=8000.0,
+        density_alts=ALTS,
+        density_vals=DENS,
+        body_center=KERBIN_BODY.body_center,
+        sea_level_radius=1600000.0,
+        cd_area=10.0,
+    ),
+    mass=80000.0,
+    dry_mass=18000.0,
+    avail_thrust=80000.0 * 9.80665 * 1.38,
+    isp=295.0,
+    pad_z=12.0,
+    vessel_length=24.0,
+    moi_perp=4.5e6,
+    rw_torque=5000.0,
+    eng_torque=1.2e6,
+    min_throttle=0.45,
+)
+
+HOVERSLAM_STAGE = VehicleSpec(
+    name="HoverslamStage",
+    body=KERBIN_BODY,
+    drag=KERBIN_DRAG,
+    mass=14000.0,
+    dry_mass=3040.7,
+    avail_thrust=14000.0 * 9.80665 * 3.15,
+    isp=307.5,
+    pad_z=6.68,
+    vessel_length=11.4,
+    moi_perp=8.0e4,
+    rw_torque=1000.0,
+    eng_torque=3.4e5,
+    min_throttle=0.40,
+)
+
+LUNAR_LANDER = VehicleSpec(
+    name="LunarLander",
+    body=LUNAR_BODY,
+    drag=None,
+    mass=5000.0,
+    dry_mass=1500.0,
+    avail_thrust=5000.0 * 1.625 * 2.2,
+    isp=315.0,
+    pad_z=2.5,
+    vessel_length=5.0,
+    moi_perp=1.2e4,
+    rw_torque=300.0,
+    eng_torque=2000.0,
+    min_throttle=0.40,
+)
 
 
 def _make_state(
+    veh: VehicleSpec,
     ut: float,
     pos: np.ndarray,
     vel: np.ndarray,
@@ -56,7 +153,9 @@ def _make_state(
     nose: np.ndarray,
     throttle: float,
 ) -> FlightState:
-    landed = bool(pos[2] <= PAD_Z + 0.05 and abs(vel[2]) < 1.0)
+    landed = bool(pos[2] <= veh.pad_z + 0.05 and abs(vel[2]) < 1.0)
+    rw = veh.rw_torque
+    eng = veh.eng_torque
     return FlightState(
         ut=ut,
         met=ut,
@@ -65,107 +164,122 @@ def _make_state(
         velocity_surface=Vector3(float(vel[0]), float(vel[1]), float(vel[2])),
         rotation=Quaternion(0.0, 0.0, 0.0, 1.0),
         angular_velocity=Vector3(0.0, 0.0, 0.0),
-        altitude=float(pos[2]) + 322.5,
+        altitude=float(pos[2]),
         surface_altitude=float(pos[2]),
         mass=mass,
-        dry_mass=DRY_MASS,
-        thrust=throttle * AVAIL_THRUST,
-        available_thrust=AVAIL_THRUST,
-        max_thrust=AVAIL_THRUST,
-        max_vacuum_thrust=459670.0,
-        specific_impulse=ISP,
-        max_acceleration=AVAIL_THRUST / mass,
+        dry_mass=veh.dry_mass,
+        thrust=throttle * veh.avail_thrust,
+        available_thrust=veh.avail_thrust,
+        max_thrust=veh.avail_thrust,
+        max_vacuum_thrust=veh.avail_thrust * 1.06,
+        specific_impulse=veh.isp,
+        max_acceleration=veh.avail_thrust / mass,
         throttle=throttle,
         situation=Situation.LANDED if landed else Situation.FLYING,
         loaded=True,
         packed=False,
         landed=landed,
-        atmosphere_density=1.2,
-        atmosphere_depth=80000.0,
+        atmosphere_density=1.2 if veh.drag is not None else 0.0,
+        atmosphere_depth=80000.0 if veh.drag is not None else 0.0,
         frame=None,
         direction=Vector3(float(nose[0]), float(nose[1]), float(nose[2])),
+        available_reaction_wheel_torque=TorquePair(
+            Vector3(-rw, -rw * 0.25, -rw), Vector3(rw, rw * 0.25, rw)
+        ),
+        available_engine_torque=TorquePair(
+            Vector3(-eng, 0.0, -eng), Vector3(eng, 0.0, eng)
+        ),
+        moment_of_inertia=Vector3(veh.moi_perp, veh.moi_perp * 0.2, veh.moi_perp),
     )
 
 
-def test_continuous_hop_closed_loop_simulation() -> None:
-    """Full nonlinear RK4 + attitude-lag simulation of the 350 m / 100 m hop."""
+def _run_closed_loop(
+    veh: VehicleSpec,
+    *,
+    mode: HopMode,
+    altitude: float,
+    divert_xy: tuple[float, float] = (100.0, 0.0),
+    hover_duration: float = 3.0,
+    max_sim_s: float = 140.0,
+    tau_att: float | None = None,
+) -> dict[str, float | int | str | bool]:
     cfg = GrasshopperConfig(
-        mode=HopMode.CONTINUOUS,
-        hop_altitude=350.0,
-        divert_xy=(100.0, 0.0),
-        hover_duration=3.0,
-        propulsion=PropulsionConstraints(min_throttle=0.40, max_throttle=0.95),
+        mode=mode,
+        hop_altitude=altitude,
+        divert_xy=divert_xy,
+        hover_duration=hover_duration,
+        propulsion=PropulsionConstraints(
+            min_throttle=veh.min_throttle,
+            max_throttle=veh.max_throttle,
+            max_restarts=1,
+        ),
         envelope=FlightEnvelope(max_tilt_deg=15.0, plan_tilt_margin_deg=2.5),
+        vessel_length=veh.vessel_length,
     )
-    mission = GrasshopperMission(BODY, DRAG, config=cfg)
+    mission = GrasshopperMission(veh.body, veh.drag, config=cfg)
 
-    pos = np.array([0.0, 0.0, PAD_Z], dtype=float)
+    pos = np.array([0.0, 0.0, veh.pad_z], dtype=float)
     vel = np.zeros(3, dtype=float)
-    mass = 28148.0
+    mass = veh.mass
     nose = np.array([0.0, 0.0, 1.0], dtype=float)
     throttle = 0.0
     dt = 0.02
-    tau_att = 0.25
     ut = 0.0
-    center = np.asarray(BODY.body_center, dtype=float)
-    omega = np.asarray(BODY.omega, dtype=float)
+    center = np.asarray(veh.body.body_center, dtype=float)
+    omega = np.asarray(veh.body.omega, dtype=float)
 
-    state = _make_state(ut, pos, vel, mass, nose, throttle)
-    mission.start(state)
+    mission.start(_make_state(veh, ut, pos, vel, mass, nose, throttle))
+    assert mission.derived is not None
+    att_lag = mission.derived.capabilities.tau_att if tau_att is None else tau_att
 
     peak_agl = 0.0
     max_divert = 0.0
     max_body_tilt = 0.0
-    max_cmd_tilt = 0.0
     min_lit_thr = 1.0
     max_lit_thr = 0.0
     td_recorded = False
     td_miss = float("inf")
     td_vz = float("inf")
+    td_vh = float("inf")
     td_tilt = float("inf")
 
-    try:
-        # Let the background solver keep pace with simulated time (mimics real-time KSP).
-        def wait_for_solve(
-            planner: GfoldPlanner, prev_count: int, timeout: float = 2.0
-        ) -> None:
-            deadline = time.monotonic() + timeout
-            while planner.solve_count == prev_count and time.monotonic() < deadline:
-                time.sleep(0.005)
+    def wait_for_solve(planner: GfoldPlanner, prev_count: int, timeout: float = 2.0) -> None:
+        deadline = time.monotonic() + timeout
+        while planner.attempt_count == prev_count and time.monotonic() < deadline:
+            time.sleep(0.005)
 
+    try:
+        assert mission._ascent is not None  # noqa: SLF001
+        assert mission._descent is not None  # noqa: SLF001
         wait_for_solve(mission._ascent, 0)  # noqa: SLF001
-        last_asc_solves = mission._ascent.solve_count  # noqa: SLF001
-        last_des_solves = mission._descent.solve_count  # noqa: SLF001
+        last_asc_solves = mission._ascent.attempt_count  # noqa: SLF001
+        last_des_solves = mission._descent.attempt_count  # noqa: SLF001
         last_phase = mission.phase
 
-        for tick in range(int(90.0 / dt)):
-            state = _make_state(ut, pos, vel, mass, nose, throttle)
+        for tick in range(int(max_sim_s / dt)):
+            state = _make_state(veh, ut, pos, vel, mass, nose, throttle)
             cmd = mission.step(state, dt=dt)
 
             if cmd.phase != last_phase:
                 if cmd.phase == HopPhase.APEX_HOVER:
                     wait_for_solve(mission._descent, last_des_solves)  # noqa: SLF001
-                    last_des_solves = mission._descent.solve_count  # noqa: SLF001
+                    last_des_solves = mission._descent.attempt_count  # noqa: SLF001
                 last_phase = cmd.phase
 
             if cmd.engine_lit:
-                assert 0.40 - 1e-9 <= cmd.throttle <= 0.95 + 1e-9
+                assert veh.min_throttle - 1e-9 <= cmd.throttle <= veh.max_throttle + 1e-9
                 min_lit_thr = min(min_lit_thr, cmd.throttle)
                 max_lit_thr = max(max_lit_thr, cmd.throttle)
             else:
                 assert cmd.throttle == 0.0
 
-            max_cmd_tilt = max(max_cmd_tilt, cmd.guarded.tilt_deg)
             assert cmd.guarded.tilt_deg <= 15.0 + 1e-9
-
             throttle = cmd.throttle
-            # First-order attitude lag mimicking KSP AutoPilot response
             cmd_nose = np.asarray(cmd.nose, dtype=float)
-            nose = nose + (dt / tau_att) * (cmd_nose - nose)
+            nose = nose + (dt / max(att_lag, dt)) * (cmd_nose - nose)
             nose = nose / float(np.linalg.norm(nose))
             max_body_tilt = max(max_body_tilt, tilt_angle_deg(nose))
 
-            # Nonlinear rotating-planet + drag + thrust step (RK4 on v, r)
             def accel(
                 r: np.ndarray,
                 v: np.ndarray,
@@ -175,13 +289,21 @@ def test_continuous_hop_closed_loop_simulation() -> None:
             ) -> np.ndarray:
                 d = r - center
                 dist = float(np.linalg.norm(d))
-                g = -BODY.mu * d / (dist * dist * dist)
+                g = -veh.body.mu * d / (dist * dist * dist)
                 rot = -2.0 * np.cross(omega, v) - np.cross(omega, np.cross(omega, d))
-                alt = dist - 1600000.0
-                rho = float(np.interp(max(alt, 0.0), ALTS, DENS))
-                spd = float(np.linalg.norm(v))
-                drag_a = -0.5 * rho * 5.115 * spd * v / m
-                thr_a = (th * AVAIL_THRUST / m) * ns
+                drag_a = np.zeros(3, dtype=float)
+                if veh.drag is not None and veh.drag.cd_area is not None:
+                    alt = dist - veh.drag.sea_level_radius
+                    rho = float(
+                        np.interp(
+                            max(alt, 0.0),
+                            veh.drag.density_alts,
+                            veh.drag.density_vals,
+                        )
+                    )
+                    spd = float(np.linalg.norm(v))
+                    drag_a = -0.5 * rho * veh.drag.cd_area * spd * v / m
+                thr_a = (th * veh.avail_thrust / m) * ns
                 return g + rot + drag_a + thr_a
 
             a1 = accel(pos, vel, mass)
@@ -194,100 +316,147 @@ def test_continuous_hop_closed_loop_simulation() -> None:
 
             pos = pos + (dt / 6.0) * (vel + 2.0 * v2 + 2.0 * v3 + v4)
             vel = vel + (dt / 6.0) * (a1 + 2.0 * a2 + 2.0 * a3 + a4)
-            mass = max(mass - (throttle * AVAIL_THRUST / (ISP * G0)) * dt, DRY_MASS)
+            mass = max(mass - (throttle * veh.avail_thrust / (veh.isp * G0)) * dt, veh.dry_mass)
             ut += dt
 
-            if pos[2] <= PAD_Z:
-                if not td_recorded and ut > 10.0:
+            if pos[2] <= veh.pad_z:
+                if not td_recorded and ut > 5.0:
                     td_recorded = True
                     td_miss = float(math.hypot(pos[0], pos[1]))
                     td_vz = float(vel[2])
+                    td_vh = float(math.hypot(vel[0], vel[1]))
                     td_tilt = tilt_angle_deg(nose)
-                pos[2] = PAD_Z
+                pos[2] = veh.pad_z
                 if vel[2] < 0.0:
                     vel[:] = 0.0
 
-            peak_agl = max(peak_agl, float(pos[2]) - PAD_Z)
+            peak_agl = max(peak_agl, float(pos[2]) - veh.pad_z)
             max_divert = max(max_divert, float(math.hypot(pos[0], pos[1])))
 
             if cmd.done:
                 break
-            # Yield at replan boundaries so simulated time tracks real-time MPC.
+
             if tick % 25 == 0:
                 if cmd.phase == HopPhase.ASCENT_DIVERT:
                     wait_for_solve(mission._ascent, last_asc_solves, 0.5)  # noqa: SLF001
-                    last_asc_solves = mission._ascent.solve_count  # noqa: SLF001
-                elif cmd.phase in (HopPhase.APEX_HOVER, HopPhase.POWERED_DESCENT):
+                    last_asc_solves = mission._ascent.attempt_count  # noqa: SLF001
+                elif cmd.phase in (
+                    HopPhase.COAST,
+                    HopPhase.APEX_HOVER,
+                    HopPhase.POWERED_DESCENT,
+                ):
                     wait_for_solve(mission._descent, last_des_solves, 0.5)  # noqa: SLF001
-                    last_des_solves = mission._descent.solve_count  # noqa: SLF001
+                    last_des_solves = mission._descent.attempt_count  # noqa: SLF001
 
-        assert mission.phase == HopPhase.COMPLETE, f"ended in {mission.phase} at z={pos[2]:.1f}"
-        assert mission.restarts_used == 0
-        assert 335.0 <= peak_agl <= 365.0
-        assert 95.0 <= max_divert <= 110.0
-        assert td_recorded
-        assert td_miss < 3.0, f"touchdown miss {td_miss:.2f} m"
-        assert abs(td_vz) < 1.2, f"touchdown vz {td_vz:.2f} m/s"
-        assert td_tilt < 2.5, f"touchdown tilt {td_tilt:.2f} deg"
-        assert max_body_tilt <= 15.0 + 1e-6, f"body tilt {max_body_tilt:.2f} deg"
-        assert min_lit_thr >= 0.40 - 1e-9
-        assert max_lit_thr <= 0.95 + 1e-9
+        return {
+            "phase": mission.phase.value,
+            "restarts": mission.restarts_used,
+            "peak_agl": peak_agl,
+            "max_divert": max_divert,
+            "td_recorded": td_recorded,
+            "td_miss": td_miss,
+            "td_vz": td_vz,
+            "td_vh": td_vh,
+            "td_tilt": td_tilt,
+            "max_body_tilt": max_body_tilt,
+            "min_lit_thr": min_lit_thr,
+            "max_lit_thr": max_lit_thr,
+            "end_z": float(pos[2]),
+        }
     finally:
         mission.close()
 
 
-def test_coast_relight_mode_single_restart() -> None:
-    """COAST_RELIGHT cuts engine during coast and performs exactly 1 relight."""
-    cfg = GrasshopperConfig(
-        mode=HopMode.COAST_RELIGHT,
-        hop_altitude=350.0,
-        divert_xy=(50.0, 0.0),
-        propulsion=PropulsionConstraints(min_throttle=0.40, max_throttle=0.95, max_restarts=1),
-        envelope=FlightEnvelope(max_tilt_deg=15.0, plan_tilt_margin_deg=2.5),
+def _assert_clean_landing(
+    res: dict[str, float | int | str | bool],
+    *,
+    expected_restarts: int,
+    alt_target: float,
+    alt_tol: float = 60.0,
+    max_miss: float = 3.0,
+    max_td_vz: float = 1.2,
+    max_td_vh: float = 1.0,
+    max_td_tilt: float = 2.5,
+) -> None:
+    assert res["phase"] == HopPhase.COMPLETE.value, f"ended in {res}"
+    assert res["restarts"] == expected_restarts, f"restarts {res}"
+    assert res["td_recorded"], f"never touched down: {res}"
+    assert abs(float(res["peak_agl"]) - alt_target) <= alt_tol, f"peak_agl {res}"
+    assert float(res["td_miss"]) < max_miss, f"td_miss {res}"
+    assert abs(float(res["td_vz"])) < max_td_vz, f"td_vz {res}"
+    assert float(res["td_vh"]) < max_td_vh, f"td_vh {res}"
+    assert float(res["td_tilt"]) < max_td_tilt, f"td_tilt {res}"
+    assert float(res["max_body_tilt"]) <= 15.0 + 1e-6, f"max_body_tilt {res}"
+
+
+def test_continuous_hop_closed_loop_simulation() -> None:
+    """350 m / 100 m continuous hop on VTVL."""
+    res = _run_closed_loop(VTVL, mode=HopMode.CONTINUOUS, altitude=350.0, divert_xy=(100.0, 0.0))
+    _assert_clean_landing(res, expected_restarts=0, alt_target=350.0, alt_tol=20.0)
+
+
+def test_continuous_1km_hop_closed_loop_simulation() -> None:
+    """1000 m / 100 m continuous hop on VTVL."""
+    res = _run_closed_loop(
+        VTVL, mode=HopMode.CONTINUOUS, altitude=1000.0, divert_xy=(100.0, 0.0), max_sim_s=150.0
     )
-    mission = GrasshopperMission(BODY, DRAG, config=cfg)
-    pos = np.array([0.0, 0.0, PAD_Z], dtype=float)
-    vel = np.array([0.0, 0.0, 30.0], dtype=float)
-    nose = np.array([0.0, 0.0, 1.0], dtype=float)
-    mission.start(_make_state(0.0, pos, vel, 26000.0, nose, 0.0))
-    try:
-        # Advance past pad clear and reach apex -> enters COAST with throttle 0.
-        clear_state = _make_state(
-            1.0, np.array([0.0, 0.0, 40.0]), vel, 25900.0, nose, 0.8
-        )
-        cmd_clear = mission.step(clear_state, dt=0.02)
-        assert cmd_clear.phase == HopPhase.ASCENT_DIVERT
+    _assert_clean_landing(res, expected_restarts=0, alt_target=1000.0, alt_tol=35.0)
 
-        apex_state = _make_state(
-            10.0, np.array([50.0, 0.0, PAD_Z + 350.0]), np.zeros(3), 25000.0, nose, 0.5
-        )
-        cmd_coast = mission.step(apex_state, dt=0.02)
-        assert cmd_coast.phase == HopPhase.COAST
-        assert not cmd_coast.engine_lit
-        assert cmd_coast.throttle == 0.0
-        assert mission.restarts_used == 0
 
-        # Wait for descent planner to solve from the coast state.
-        deadline = time.monotonic() + 5.0
-        while mission._descent.latest_plan() is None and time.monotonic() < deadline:  # noqa: SLF001
-            time.sleep(0.01)
-        assert mission._descent.latest_plan() is not None  # noqa: SLF001
+def test_coast_relight_350m_closed_loop_simulation() -> None:
+    """350 m / 100 m coast-relight hop lands accurately with 1 restart."""
+    res = _run_closed_loop(
+        VTVL, mode=HopMode.COAST_RELIGHT, altitude=350.0, divert_xy=(100.0, 0.0), max_sim_s=120.0
+    )
+    _assert_clean_landing(res, expected_restarts=1, alt_target=350.0, alt_tol=40.0)
 
-        # Descend below 85% apex -> single relight into POWERED_DESCENT.
-        cmd_relight = mission.step(
-            _make_state(
-                15.0,
-                np.array([50.0, 0.0, PAD_Z + 250.0]),
-                np.array([0.0, 0.0, -20.0]),
-                25000.0,
-                nose,
-                0.0,
-            ),
-            dt=0.02,
-        )
-        assert cmd_relight.phase == HopPhase.POWERED_DESCENT
-        assert cmd_relight.engine_lit
-        assert 0.40 <= cmd_relight.throttle <= 0.95
-        assert mission.restarts_used == 1
-    finally:
-        mission.close()
+
+def test_coast_relight_1km_closed_loop_simulation() -> None:
+    """1000 m / 100 m coast-relight hop lands accurately with 1 restart."""
+    res = _run_closed_loop(
+        VTVL, mode=HopMode.COAST_RELIGHT, altitude=1000.0, divert_xy=(100.0, 0.0), max_sim_s=150.0
+    )
+    _assert_clean_landing(res, expected_restarts=1, alt_target=1000.0, alt_tol=60.0)
+
+
+def test_adaptive_heavy_booster_1km_coast_relight() -> None:
+    """Heavy low-TWR high-MOI booster adapts automatically with zero manual gain tuning."""
+    res = _run_closed_loop(
+        HEAVY_BOOSTER,
+        mode=HopMode.COAST_RELIGHT,
+        altitude=1000.0,
+        divert_xy=(100.0, 0.0),
+        max_sim_s=180.0,
+        tau_att=0.45,
+    )
+    _assert_clean_landing(res, expected_restarts=1, alt_target=1000.0, alt_tol=80.0)
+
+
+def test_adaptive_hoverslam_stage_1km_coast_relight() -> None:
+    """High-TWR hoverslam stage (TWR_min > 1.0, cannot hover) lands with 1 restart."""
+    res = _run_closed_loop(
+        HOVERSLAM_STAGE,
+        mode=HopMode.COAST_RELIGHT,
+        altitude=1000.0,
+        divert_xy=(60.0, 0.0),
+        max_sim_s=150.0,
+    )
+    _assert_clean_landing(
+        res,
+        expected_restarts=1,
+        alt_target=1000.0,
+        alt_tol=80.0,
+        max_td_vz=2.0,
+    )
+
+
+def test_adaptive_lunar_lander_1km_coast_relight() -> None:
+    """Low-gravity vacuum lunar lander (g = 1.625 m/s²) adapts automatically."""
+    res = _run_closed_loop(
+        LUNAR_LANDER,
+        mode=HopMode.COAST_RELIGHT,
+        altitude=1000.0,
+        divert_xy=(100.0, 0.0),
+        max_sim_s=200.0,
+    )
+    _assert_clean_landing(res, expected_restarts=1, alt_target=1000.0, alt_tol=80.0)

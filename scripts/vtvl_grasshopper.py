@@ -32,6 +32,7 @@ from recovery.guidance import (
     HopMode,
     HopPhase,
     PropulsionConstraints,
+    VehicleCapabilities,
     tilt_angle_deg,
 )
 
@@ -165,6 +166,42 @@ def _arm_engines_safely(booster: Any, *, timeout: float = 3.0) -> FlightState:
     )
 
 
+def _sample_vessel_length(booster: Any, surface_altitude: float) -> float | None:
+    """Compute physical standing height immune to engine plume/FX bounding boxes."""
+    try:
+        frame = booster.raw.reference_frame
+        max_y = max(float(p.bounding_box(frame)[1][1]) for p in booster.raw.parts.all)
+        length = max_y + float(surface_altitude)
+        return length if (math.isfinite(length) and length > 0.5) else None
+    except Exception:
+        return None
+
+
+def _sample_powered_pitch_torque(booster: Any) -> float | None:
+    """Estimate pitch/yaw control torque (N·m) from engine gimbal + reaction wheels."""
+    try:
+        frame = booster.raw.reference_frame
+        total = 0.0
+        for eng in booster.raw.parts.engines:
+            if getattr(eng, "gimballed", False):
+                g_deg = float(getattr(eng, "gimbal_range", 0.0))
+                if g_deg > 0.0:
+                    thrust = float(
+                        eng.available_thrust
+                        if eng.available_thrust > 0.0
+                        else eng.max_thrust
+                    )
+                    lever = abs(float(eng.part.position(frame)[1]))
+                    total += thrust * math.sin(math.radians(g_deg)) * lever
+        rw = booster.raw.available_reaction_wheel_torque
+        rw_pitch = max(abs(float(rw[0][0])), abs(float(rw[1][0])))
+        rw_yaw = max(abs(float(rw[0][2])), abs(float(rw[1][2])))
+        total += min(rw_pitch, rw_yaw)
+        return total if (math.isfinite(total) and total > 0.0) else None
+    except Exception:
+        return None
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Execute a constraint-compliant VTVL Grasshopper hop in KSP."
@@ -193,7 +230,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--hz", type=float, default=50.0, help="Control-loop rate (Hz)")
     parser.add_argument(
-        "--max-flight-s", type=float, default=120.0, help="Safety timeout (s)"
+        "--max-flight-s",
+        type=float,
+        default=None,
+        help="Optional safety timeout (s); auto-derived from hop kinematics if omitted",
     )
     parser.add_argument(
         "--no-debug", action="store_true", help="Disable in-game debug trajectory drawing"
@@ -257,7 +297,7 @@ def main(argv: list[str] | None = None) -> int:
         max_throttle=args.max_throttle,
     )
     env = FlightEnvelope(max_tilt_deg=args.max_tilt)
-    cfg = GrasshopperConfig(
+    base_cfg = GrasshopperConfig(
         mode=HopMode(args.mode),
         hop_altitude=args.altitude,
         divert_xy=(args.divert_x, args.divert_y),
@@ -316,7 +356,6 @@ def main(argv: list[str] | None = None) -> int:
             initial_parts = len(b.raw.parts.all)
             initial_mass = float(s0.mass)
 
-            b.controls.target_smoothing_time = 0.12
             b.controls.apply(
                 throttle=0.0,
                 target_direction=(0.0, 0.0, 1.0),
@@ -327,9 +366,13 @@ def main(argv: list[str] | None = None) -> int:
                 legs=True,
             )
 
+            vessel_length = _sample_vessel_length(b, float(s0.surface_altitude))
+            powered_torque = _sample_powered_pitch_torque(b)
             print(
                 f"Connected to {args.vessel!r} at lat={pad_lat:.6f}, lon={pad_lon:.6f}, "
-                f"mass={initial_mass:.1f} kg, up_ref={tuple(round(c, 3) for c in up_ref)}"
+                f"mass={initial_mass:.1f} kg, len={vessel_length}, "
+                f"est_torque={powered_torque}, "
+                f"up_ref={tuple(round(c, 3) for c in up_ref)}"
             )
             s_armed = _arm_engines_safely(b)
             print(
@@ -339,6 +382,39 @@ def main(argv: list[str] | None = None) -> int:
             )
 
             body_spec, drag_spec = b.sample_predictor_specs(mass=float(s_armed.mass))
+            caps_init = VehicleCapabilities.from_state(
+                body_spec,
+                s_armed,
+                prop,
+                env,
+                throttle_margin=base_cfg.throttle_margin,
+                powered_pitch_torque_nm=powered_torque,
+            )
+            b.controls.target_smoothing_time = caps_init.autopilot_smoothing_s
+            cfg = GrasshopperConfig(
+                mode=base_cfg.mode,
+                hop_altitude=base_cfg.hop_altitude,
+                divert_xy=base_cfg.divert_xy,
+                hover_duration=base_cfg.hover_duration,
+                propulsion=prop,
+                envelope=env,
+                vessel_length=vessel_length,
+                autopilot_smoothing_s=caps_init.autopilot_smoothing_s,
+                powered_pitch_torque_nm=powered_torque,
+            )
+            max_flight_s = (
+                float(args.max_flight_s)
+                if args.max_flight_s is not None
+                else max(
+                    120.0,
+                    6.0
+                    * math.sqrt(
+                        2.0 * cfg.hop_altitude / max(body_spec.surface_gravity, 0.5)
+                    )
+                    + cfg.hover_duration
+                    + 60.0,
+                )
+            )
             print(
                 f"Sampled specs: body={b.raw.orbit.body.name}, "
                 f"g0={body_spec.surface_gravity:.4f} m/s^2, "
@@ -355,6 +431,20 @@ def main(argv: list[str] | None = None) -> int:
 
             mission = GrasshopperMission(body_spec, drag_spec, config=cfg)
             mission.start(s_armed)
+            derived = mission.derived
+            assert derived is not None
+            dcaps = derived.capabilities
+            print(
+                f"Adaptive params: TWR=[{dcaps.twr_min:.2f}, {dcaps.twr_max:.2f}] "
+                f"can_hover={dcaps.can_hover} alpha_pow={dcaps.alpha_att_powered:.2f} "
+                f"alpha_cst={dcaps.alpha_att_coast:.2f} rad/s^2 "
+                f"t_smooth={dcaps.autopilot_smoothing_s:.3f}s tau_att={dcaps.tau_att:.3f}s "
+                f"tilt_cmd/plan={derived.cmd_max_tilt_deg:.1f}/{derived.plan_max_tilt_deg:.1f}deg "
+                f"pad_clear={derived.pad_clear_height:.1f}m@{derived.pad_clear_throttle:.2f} "
+                f"gate={derived.h_gate:.1f}m/{derived.v_gate:.2f}m/s "
+                f"a_term={derived.a_term:.2f}m/s^2 flare={derived.h_flare:.1f}m "
+                f"meco={derived.meco_h_agl:.1f}m timeout={max_flight_s:.0f}s"
+            )
             # Give the background ascent solver a brief head start before liftoff.
             deadline = time.monotonic() + 1.0
             while (
@@ -408,9 +498,9 @@ def main(argv: list[str] | None = None) -> int:
                     dt = pacer.tick()
                     now_wall = time.monotonic()
                     t_elapsed = now_wall - t0_wall
-                    if t_elapsed > args.max_flight_s:
+                    if t_elapsed > max_flight_s:
                         raise RuntimeError(
-                            f"safety timeout exceeded ({args.max_flight_s:.0f} s) "
+                            f"safety timeout exceeded ({max_flight_s:.0f} s) "
                             f"in phase {mission.phase.value}"
                         )
                     tel_err = b.telemetry_error
@@ -469,7 +559,7 @@ def main(argv: list[str] | None = None) -> int:
                             stats["cmd_thr_violations"] += 1
                         if lit_since_wall is None:
                             lit_since_wall = now_wall
-                        elif now_wall - lit_since_wall > 0.35:
+                        elif now_wall - lit_since_wall > (0.5 / prop.max_throttle_rate):
                             stats["min_meas_thr"] = min(stats["min_meas_thr"], float(s.throttle))
                             stats["max_meas_thr"] = max(stats["max_meas_thr"], float(s.throttle))
                     else:
