@@ -16,12 +16,14 @@ from recovery.guidance import (
     PropulsionConstraints,
     TerminalTarget,
     TrackingConfig,
+    VehicleCapabilities,
     allocate_accel,
     plan_thrust,
     tilt_angle_deg,
 )
 from recovery.guidance.plan import Plan
-from recovery.types import FlightState, Quaternion, Situation, Vector3
+from recovery.specs import BodySpec
+from recovery.types import FlightState, Quaternion, Situation, TorquePair, Vector3
 
 
 def _state(*, mass: float = 20000.0, avail: float = 400000.0, z: float = 50.0) -> FlightState:
@@ -172,3 +174,79 @@ def test_executor_terminal_and_tracking_honor_max_throttle() -> None:
         time_to_go=5.0,
     )
     assert term_low.throttle == pytest.approx(0.40)
+
+
+def test_allocate_accel_preserves_tilt_under_vertical_saturation() -> None:
+    thr, nose, tilt_clamped, thr_clamped = allocate_accel(
+        np.array([4.0, 0.0, 18.0]),
+        mass=20000.0,
+        available_thrust=300000.0,
+        min_throttle=0.40,
+        max_throttle=0.95,
+        max_tilt_deg=15.0,
+    )
+    assert thr_clamped
+    assert not tilt_clamped
+    assert thr == pytest.approx(0.95)
+    # Lateral steering must NOT collapse to 0 deg when vertical demand saturates thrust.
+    expected_tilt = math.degrees(math.atan2(4.0, 18.0))
+    assert tilt_angle_deg(nose) == pytest.approx(expected_tilt, abs=1e-6)
+    assert nose[0] > 0.2
+
+
+def test_flight_envelope_allows_unbounded_speeds() -> None:
+    env = FlightEnvelope(max_ascent_speed=None, max_descent_speed=None)
+    assert env.max_ascent_speed is None
+    assert env.max_descent_speed is None
+    with pytest.raises(ValueError):
+        FlightEnvelope(max_ascent_speed=0.0)
+    with pytest.raises(ValueError):
+        FlightEnvelope(max_descent_speed=-10.0)
+
+
+def test_vehicle_capabilities_across_vehicle_classes() -> None:
+    body = BodySpec(
+        mu=25105024000000.0,
+        omega=(0.0, 0.0, 0.0),
+        body_center=(0.0, 0.0, -1600000.0),
+        body_radius=1600000.0,
+        surface_gravity=9.80665,
+    )
+    prop = PropulsionConstraints(min_throttle=0.40, max_throttle=0.95)
+    env = FlightEnvelope(max_tilt_deg=15.0, plan_tilt_margin_deg=2.5)
+
+    hover_state = _state(mass=28000.0, avail=432000.0, z=10.0)
+    hover_state = FlightState(
+        **{
+            **hover_state.__dict__,
+            "moment_of_inertia": Vector3(1.0e5, 2.0e4, 1.0e5),
+            "available_reaction_wheel_torque": TorquePair(
+                Vector3(-2000.0, -500.0, -2000.0), Vector3(2000.0, 500.0, 2000.0)
+            ),
+            "available_engine_torque": TorquePair(
+                Vector3(-250000.0, 0.0, -250000.0), Vector3(250000.0, 0.0, 250000.0)
+            ),
+        }
+    )
+    caps_hover = VehicleCapabilities.from_state(body, hover_state, prop, env)
+    assert caps_hover.can_hover
+    assert caps_hover.alpha_att_powered > caps_hover.alpha_att_coast > 0.0
+    assert 0.0 < caps_hover.cmd_max_tilt_deg < env.max_tilt_deg
+    assert caps_hover.plan_max_tilt_deg <= caps_hover.cmd_max_tilt_deg
+
+    # Light high-TWR hoverslam vehicle (TWR_min > 1.0)
+    slam_state = FlightState(
+        **{
+            **hover_state.__dict__,
+            "mass": 14000.0,
+            "moment_of_inertia": Vector3(2.0e6, 2.0e5, 2.0e6),
+            "available_engine_torque": TorquePair(
+                Vector3(-500000.0, 0.0, -500000.0), Vector3(500000.0, 0.0, 500000.0)
+            ),
+        }
+    )
+    caps_slam = VehicleCapabilities.from_state(body, slam_state, prop, env)
+    assert not caps_slam.can_hover
+    assert caps_slam.twr_min > 1.0
+    # Higher MOI relative to torque yields slower attitude response time.
+    assert caps_slam.tau_att > caps_hover.tau_att

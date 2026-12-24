@@ -6,6 +6,7 @@ from .constraints import (
     FlightEnvelope,
     GuardedCommand,
     PropulsionConstraints,
+    VehicleCapabilities,
     allocate_accel,
     tilt_angle_deg,
 )
@@ -27,6 +28,7 @@ from .controlled import ControlledPredictor, ImpactResult, Trajectory
 from .correction import Correction, TerminalCorrector
 from .gfold import GfoldConfig, GfoldPlanner, GfoldSolution, GfoldSolver
 from .grasshopper import (
+    DerivedMissionParams,
     GrasshopperConfig,
     GrasshopperMission,
     HopMode,
@@ -34,6 +36,8 @@ from .grasshopper import (
     HoverController,
     MissionCommand,
     TerminalTouchdownController,
+    predict_ballistic_apogee,
+    propagate_ballistic_for,
 )
 from .plan import GuidanceCommand, Plan, PlanExecutor, TerminalTarget, plan_to_virtual_control
 from .scvx import (
@@ -65,6 +69,7 @@ __all__ = [
     "ControlSegment",
     "ControlledPredictor",
     "Correction",
+    "DerivedMissionParams",
     "DescentProblem",
     "EngineModel",
     "FixedNose",
@@ -109,6 +114,7 @@ __all__ = [
     "Trigger",
     "TriggerKind",
     "UpNose",
+    "VehicleCapabilities",
     "VirtualControl",
     "allocate_accel",
     "build_descent_problem",
@@ -117,5 +123,7 @@ __all__ = [
     "plan_is_usable",
     "plan_thrust",
     "plan_to_virtual_control",
+    "predict_ballistic_apogee",
+    "propagate_ballistic_for",
     "tilt_angle_deg",
 ]

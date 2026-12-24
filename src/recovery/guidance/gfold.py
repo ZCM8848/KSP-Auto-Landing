@@ -81,7 +81,7 @@ class GfoldConfig:
     solvers: tuple[str, ...] = ("ECOS", "CLARABEL", "QOCO")
     """Ordered CVXPY solver preference (first installed solver that succeeds)."""
 
-    tf_grid_points: int = 7
+    tf_grid_points: int = 11
     """Coarse grid probes for cold-start flight-time search."""
 
     tf_golden_iters: int = 7
@@ -90,13 +90,13 @@ class GfoldConfig:
     warm_tf_iters: int = 4
     """Golden-section refinement steps around a warm-start ``tf_hint``."""
 
-    warm_tf_span: float = 0.15
+    warm_tf_span: float = 0.25
     """Relative half-width around ``tf_hint`` for warm-start search."""
 
-    min_tf: float = 2.0
+    min_tf: float = 1.0
     """Absolute lower bound on flight time (s)."""
 
-    max_tf: float = 120.0
+    max_tf: float = 240.0
     """Absolute upper bound on flight time (s)."""
 
     drag_passes: int = 2
@@ -229,9 +229,11 @@ class _CompiledSocp:
             self.z >= self.z_dry,
             self.z <= self.z_init,
             self.r[:, 2] >= self.floor_z,
-            self.v[:, 2] >= -float(config.envelope.max_descent_speed),
-            self.v[:, 2] <= float(config.envelope.max_ascent_speed),
         ]
+        if config.envelope.max_descent_speed is not None:
+            constraints.append(self.v[:, 2] >= -float(config.envelope.max_descent_speed))
+        if config.envelope.max_ascent_speed is not None:
+            constraints.append(self.v[:, 2] <= float(config.envelope.max_ascent_speed))
 
         # Precompute linear Coriolis & centrifugal matrices (constants from BodySpec)
         # a_rot(r, v) = -2 ω × v - ω × (ω × (r - center))
@@ -643,30 +645,92 @@ class GfoldSolver:
         available_thrust: float,
         isp: float,
     ) -> tuple[float, float]:
-        g = max(float(self._body.surface_gravity), 1.0)
+        g = max(float(self._body.surface_gravity), 0.1)
         t_min_plan, t_max_plan = self._config.propulsion.planning_bounds(
             self._config.throttle_margin
         )
-        a_max = max(t_max_plan * available_thrust / max(m0, _MIN_MASS) - g, 1.0)
-        dist = float(np.linalg.norm(rf - r0))
-        dv = float(np.linalg.norm(vf - v0))
-        t_kin = max(math.sqrt(2.0 * dist / a_max), dv / a_max)
-        t_lo = max(self._config.min_tf, 0.7 * t_kin)
+        m_cur = max(m0, _MIN_MASS)
+        m_end_lo = max(dry_mass, 0.65 * m_cur)
+        cos_plan = math.cos(math.radians(self._config.envelope.plan_max_tilt_deg))
+        sin_plan = math.sin(math.radians(self._config.envelope.plan_max_tilt_deg))
+        a_up_max = max(t_max_plan * available_thrust / m_end_lo * cos_plan - g, 0.2 * g)
+        a_min0 = t_min_plan * available_thrust / m_cur
+        a_lat_max = max(t_max_plan * available_thrust / m_end_lo * sin_plan, 0.1 * g)
 
-        alpha = 1.0 / (isp * G0)
-        fuel = max(m0 - dry_mass, 0.0)
-        t_fuel_max = fuel / max(alpha * t_min_plan * available_thrust, _EPS)
-        t_hi = min(
-            self._config.max_tf,
-            t_fuel_max * 0.98,
-            max(t_lo + 12.0, 2.8 * max(t_kin, 4.0) + 12.0),
+        dz = float(rf[2] - r0[2])
+        v0z = float(v0[2])
+        vfz = float(vf[2])
+        dvz = vfz - v0z
+        dxy = float(np.linalg.norm(rf[:2] - r0[:2]))
+        dvxy = float(np.linalg.norm(vf[:2] - v0[:2]))
+
+        t_lat = (
+            max(dvxy / a_lat_max, math.sqrt(2.0 * dxy / a_lat_max))
+            if (dxy > 0.0 or dvxy > 0.0)
+            else 0.0
         )
+        alpha = 1.0 / (isp * G0)
+        fuel = max(m_cur - dry_mass, 0.0)
+        t_fuel_max = fuel / max(alpha * t_min_plan * available_thrust, _EPS)
+
+        if a_min0 * cos_plan >= g and dz < 0.0:
+            # Hoverslam descent (T_min * cos(theta) >= m*g): bracket tightly around
+            # the narrow physically feasible deceleration window.
+            h_drop = max(-dz, 0.0)
+            v_avg_lo = max(0.5 * (-v0z - vfz), 1.0)
+            t_lo = max(
+                self._config.min_tf,
+                0.7 * max(dvz / a_up_max, 0.0),
+                0.5 * (h_drop / max(max(-v0z, -vfz, 1.0), 1.0)),
+            )
+            a_net_min = max(a_min0 * cos_plan - g, 0.1 * g)
+            t_stop_max = max(dvz, 0.0) / a_net_min
+            t_hi = max(
+                t_lo + 2.0,
+                t_stop_max * 1.45,
+                1.5 * (h_drop / v_avg_lo),
+                t_lat * 1.6,
+            )
+            t_hi = min(self._config.max_tf, t_fuel_max * 0.98, t_hi)
+        else:
+            # Hover-capable (or ascending): 1D bang-bang vertical time bound.
+            if dz < 0.0:
+                h_drop = -dz
+                v_dn = max(-v0z, 0.0)
+                t_brake_min = max(dvz, 0.0) / a_up_max
+                t_fall = (math.sqrt(v_dn * v_dn + 2.0 * g * h_drop) - v_dn) / g
+                t_bb = max(t_brake_min, t_fall)
+                t_lo = max(self._config.min_tf, 0.65 * max(t_bb, t_lat))
+                t_hi = max(t_lo + 10.0, 2.8 * max(t_bb, t_lat, 4.0) + 10.0)
+            else:
+                h_rise = max(dz, 0.0)
+                v_up = max(v0z, 0.0)
+                t_acc_min = max(dvz, 0.0) / a_up_max
+                # Time to climb h_rise at max upward accel (or decel under g if v0z > vfz)
+                if v_up > max(vfz, 0.0) and h_rise > 0.0:
+                    disc = max(v_up * v_up - 2.0 * g * h_rise, 0.0)
+                    t_coast = (v_up - math.sqrt(disc)) / g
+                    t_bb = max(t_acc_min, t_coast, 2.0 * h_rise / max(v_up + max(vfz, 0.0), 1.0))
+                else:
+                    t_bb = max(
+                        t_acc_min,
+                        math.sqrt(2.0 * h_rise / max(a_up_max, 0.2 * g)),
+                    )
+                t_lo = max(self._config.min_tf, 0.65 * max(t_bb, t_lat))
+                t_hi = max(t_lo + 10.0, 2.8 * max(t_bb, t_lat, 4.0) + 10.0)
+            t_hi = min(self._config.max_tf, t_fuel_max * 0.98, t_hi)
+
         if t_hi <= t_lo:
             t_hi = min(self._config.max_tf, max(t_lo + 4.0, self._config.min_tf + 4.0))
         return t_lo, t_hi
 
     def _objective_cost(self, sol: GfoldSolution) -> float:
-        return sol.fuel_used + self._config.glide_slope_slack_weight * sol.slack_violation
+        gap_pen = 1.0e5 * max(sol.lossless_gap - 1e-3, 0.0)
+        return (
+            sol.fuel_used
+            + self._config.glide_slope_slack_weight * sol.slack_violation
+            + gap_pen
+        )
 
     def _golden_search(
         self,
@@ -773,6 +837,7 @@ class GfoldSolver:
             )
 
         best: GfoldSolution | None = None
+        best_grid_sol: GfoldSolution | None = None
         if tf_hint is not None and math.isfinite(tf_hint) and tf_hint > self._config.min_tf:
             hint = min(max(float(tf_hint), self._config.min_tf), self._config.max_tf)
             span = max(hint * self._config.warm_tf_span, 1.0)
@@ -788,10 +853,20 @@ class GfoldSolver:
             ]
             feasible = [(t_val, s) for t_val, s in results if s is not None]
             if not feasible:
-                raise RuntimeError(
-                    f"G-FOLD infeasible across tf in [{t_lo:.1f}, {t_hi:.1f}] s "
-                    f"(r0={tuple(np.round(r0, 1))}, rf={tuple(np.round(rf, 1))}, m0={m0:.0f})"
-                )
+                # One midpoint refinement pass catches narrow hoverslam windows.
+                mids = 0.5 * (grid[:-1] + grid[1:])
+                mid_results: list[tuple[float, GfoldSolution | None]] = [
+                    (float(t_val), eval_single(float(t_val))) for t_val in mids
+                ]
+                mid_feasible = [(t_val, s) for t_val, s in mid_results if s is not None]
+                if not mid_feasible:
+                    raise RuntimeError(
+                        f"G-FOLD infeasible across tf in [{t_lo:.1f}, {t_hi:.1f}] s "
+                        f"(r0={tuple(np.round(r0, 1))}, rf={tuple(np.round(rf, 1))}, m0={m0:.0f})"
+                    )
+                combined = sorted([*results, *mid_results], key=lambda item: item[0])
+                grid = np.array([item[0] for item in combined], dtype=float)
+                results = combined
             best_idx, (best_t, best_sol) = min(
                 enumerate(results),
                 key=lambda item: (
@@ -799,6 +874,7 @@ class GfoldSolver:
                 ),
             )
             best = best_sol
+            best_grid_sol = best_sol
             a = float(grid[max(best_idx - 1, 0)])
             b = float(grid[min(best_idx + 1, len(grid) - 1)])
             if b > a + 0.1:
@@ -810,29 +886,73 @@ class GfoldSolver:
             del best_t
 
         assert best is not None
-        # Final fixed-point refinement pass(es) at tf* with updated z0_ref + drag
+        # Final fixed-point refinement pass(es) at tf* with regression guard.
         if self._config.drag_passes > 1:
-            z0_ref, a_ext = self._refine_ref(best)
-            for _ in range(self._config.drag_passes - 1):
-                refined_sol = self._solve_once(
-                    tf=best.tf,
-                    t0_ut=state.ut,
-                    r0=r0,
-                    v0=v0,
-                    m0=m0,
-                    rf=rf,
-                    vf=vf,
-                    dry_mass=dry_val,
-                    available_thrust=thrust_avail,
-                    isp=isp_val,
-                    accel_bias=bias,
-                    z0_ref=z0_ref,
-                    a_ext=a_ext,
-                )
-                if refined_sol is None:
-                    break
-                best = refined_sol
-                z0_ref, a_ext = self._refine_ref(best)
+            def _refine_at(tf_val: float, seed_sol: GfoldSolution) -> GfoldSolution | None:
+                z0_ref, a_ext = self._refine_ref(seed_sol)
+                cur: GfoldSolution | None = None
+                for _ in range(self._config.drag_passes - 1):
+                    refined_sol = self._solve_once(
+                        tf=tf_val,
+                        t0_ut=state.ut,
+                        r0=r0,
+                        v0=v0,
+                        m0=m0,
+                        rf=rf,
+                        vf=vf,
+                        dry_mass=dry_val,
+                        available_thrust=thrust_avail,
+                        isp=isp_val,
+                        accel_bias=bias,
+                        z0_ref=z0_ref,
+                        a_ext=a_ext,
+                    )
+                    if refined_sol is None:
+                        break
+                    cur = refined_sol
+                    z0_ref, a_ext = self._refine_ref(cur)
+                return cur
+
+            cand = _refine_at(best.tf, best)
+            is_clean = (
+                cand is not None
+                and cand.slack_violation <= max(best.slack_violation + 0.5, 0.5)
+                and cand.lossless_gap <= max(best.lossless_gap * 5.0, 5e-3)
+            )
+            if is_clean and cand is not None:
+                best = cand
+            else:
+                backup_tfs = [best.tf * 1.06, best.tf * 1.12]
+                if best_grid_sol is not None and abs(best_grid_sol.tf - best.tf) > 0.05:
+                    backup_tfs.append(best_grid_sol.tf)
+                best_backup: GfoldSolution | None = cand
+                for btf in backup_tfs:
+                    if not (self._config.min_tf <= btf <= self._config.max_tf):
+                        continue
+                    bsol = self.solve_fixed_tf(
+                        t0_ut=state.ut,
+                        r0=r0,
+                        v0=v0,
+                        m0=m0,
+                        target=target,
+                        dry_mass=dry_val,
+                        available_thrust=thrust_avail,
+                        isp=isp_val,
+                        tf=btf,
+                        accel_bias=bias,
+                        previous=previous,
+                        passes=self._config.drag_passes,
+                    )
+                    if bsol is not None and (
+                        best_backup is None
+                        or self._objective_cost(bsol) < self._objective_cost(best_backup)
+                    ):
+                        best_backup = bsol
+                if best_backup is not None and (
+                    self._objective_cost(best_backup) < self._objective_cost(best)
+                    or (best_backup.slack_violation <= 0.5 and best_backup.lossless_gap <= 5e-3)
+                ):
+                    best = best_backup
 
         total_ms = (time.perf_counter() - t_total_start) * 1000.0
         return GfoldSolution(
@@ -855,6 +975,7 @@ class _GfoldRequest:
     dry_mass: float | None
     tf_hint: float | None
     accel_bias: np.ndarray | None
+    use_warm_start: bool = True
 
 
 class GfoldPlanner:
@@ -875,6 +996,7 @@ class GfoldPlanner:
         self._latest: GfoldSolution | None = None
         self._last_error: str | None = None
         self._solve_count = 0
+        self._attempt_count = 0
 
     @property
     def solver(self) -> GfoldSolver:
@@ -917,6 +1039,7 @@ class GfoldPlanner:
         dry_mass: float | None = None,
         tf_hint: float | None = None,
         accel_bias: np.ndarray | None = None,
+        use_warm_start: bool = True,
     ) -> None:
         """Queue a fresh solve request (latest-wins; stale states are dropped)."""
         req = _GfoldRequest(
@@ -927,6 +1050,7 @@ class GfoldPlanner:
             dry_mass=dry_mass,
             tf_hint=tf_hint,
             accel_bias=accel_bias,
+            use_warm_start=use_warm_start,
         )
         with self._lock:
             had_pending = self._pending is not None
@@ -952,6 +1076,11 @@ class GfoldPlanner:
         with self._lock:
             return self._solve_count
 
+    @property
+    def attempt_count(self) -> int:
+        with self._lock:
+            return self._attempt_count
+
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
@@ -967,8 +1096,9 @@ class GfoldPlanner:
             if req is None:
                 continue
             hint = req.tf_hint
-            if hint is None and prev is not None:
-                rem = prev.duration - max(float(req.state.ut) - prev.t0_ut, 0.0)
+            prev_for_solve: Plan | None = prev if req.use_warm_start else None
+            if hint is None and prev_for_solve is not None:
+                rem = prev_for_solve.duration - max(float(req.state.ut) - prev_for_solve.t0_ut, 0.0)
                 if rem > self._solver.config.min_tf:
                     hint = rem
             try:
@@ -980,14 +1110,16 @@ class GfoldPlanner:
                     dry_mass=req.dry_mass,
                     tf_hint=hint,
                     accel_bias=req.accel_bias,
-                    previous=prev,
+                    previous=prev_for_solve,
                 )
             except Exception as exc:  # noqa: BLE001 - keep previous plan alive
                 logger.warning("G-FOLD solve failed: %s", exc)
                 with self._lock:
                     self._last_error = f"{type(exc).__name__}: {exc}"
+                    self._attempt_count += 1
                 continue
             with self._lock:
                 self._latest = sol
                 self._last_error = None
                 self._solve_count += 1
+                self._attempt_count += 1

@@ -24,10 +24,14 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..specs import BodySpec
+from ..types import FlightState, TorquePair
+
 Vec3 = tuple[float, float, float]
 
 _UP = np.array([0.0, 0.0, 1.0], dtype=float)
 _EPS = 1e-9
+_G0 = 9.80665
 
 
 @dataclass(frozen=True)
@@ -105,11 +109,11 @@ class FlightEnvelope:
     max_angular_rate_deg_s: float = 12.0
     """Maximum commanded pitch/yaw slew rate (deg/s)."""
 
-    max_ascent_speed: float = 80.0
-    """Maximum upward speed magnitude (m/s)."""
+    max_ascent_speed: float | None = None
+    """Optional maximum upward speed magnitude (m/s), or ``None`` for unbounded."""
 
-    max_descent_speed: float = 60.0
-    """Maximum downward speed magnitude (m/s)."""
+    max_descent_speed: float | None = None
+    """Optional maximum downward speed magnitude (m/s), or ``None`` for unbounded."""
 
     touchdown_speed: float = 0.8
     """Target vertical touchdown speed magnitude (m/s)."""
@@ -136,15 +140,202 @@ class FlightEnvelope:
                 "max_angular_rate_deg_s must be positive and finite, got "
                 f"{self.max_angular_rate_deg_s}"
             )
-        for name in ("max_ascent_speed", "max_descent_speed", "touchdown_speed"):
-            val = float(getattr(self, name))
-            if not math.isfinite(val) or val <= 0.0:
-                raise ValueError(f"{name} must be positive and finite, got {val}")
+        for name in ("max_ascent_speed", "max_descent_speed"):
+            opt_val = getattr(self, name)
+            if opt_val is not None:
+                val = float(opt_val)
+                if not math.isfinite(val) or val <= 0.0:
+                    raise ValueError(f"{name} must be positive and finite, got {val}")
+        td = float(self.touchdown_speed)
+        if not math.isfinite(td) or td <= 0.0:
+            raise ValueError(f"touchdown_speed must be positive and finite, got {td}")
 
     @property
     def plan_max_tilt_deg(self) -> float:
         """Tilt ceiling passed to trajectory planners (deg)."""
         return self.max_tilt_deg - self.plan_tilt_margin_deg
+
+
+def _axis_torque(pair: TorquePair, index: int) -> float:
+    neg = (pair.negative.x, pair.negative.y, pair.negative.z)[index]
+    pos = (pair.positive.x, pair.positive.y, pair.positive.z)[index]
+    return max(abs(float(neg)), abs(float(pos)))
+
+
+@dataclass(frozen=True)
+class VehicleCapabilities:
+    """Physics-derived acceleration, attitude, and lag scales for any rocket.
+
+    All fields are computed from the live :class:`FlightState`,
+    :class:`BodySpec`, :class:`PropulsionConstraints`, and
+    :class:`FlightEnvelope` with zero vehicle-specific magic numbers.
+    """
+
+    gravity: float
+    mass: float
+    dry_mass: float
+    available_thrust: float
+    isp: float
+    exhaust_velocity: float
+    a_min: float
+    a_max: float
+    a_min_plan: float
+    a_max_plan: float
+    twr_min: float
+    twr_max: float
+    can_hover: bool
+    alpha_att_powered: float
+    alpha_att_coast: float
+    t_brake: float
+    autopilot_smoothing_s: float
+    tau_att: float
+    tau_thr: float
+    cmd_tilt_margin_deg: float
+    cmd_max_tilt_deg: float
+    plan_max_tilt_deg: float
+    a_brake_plan: float
+    a_brake_max: float
+    a_nom: float
+    a_lat_plan: float
+    a_lat_term: float
+
+    @classmethod
+    def from_state(
+        cls,
+        body: BodySpec,
+        state: FlightState,
+        propulsion: PropulsionConstraints,
+        envelope: FlightEnvelope,
+        *,
+        throttle_margin: float = 0.02,
+        autopilot_smoothing_s: float | None = None,
+        powered_pitch_torque_nm: float | None = None,
+    ) -> VehicleCapabilities:
+        """Derive vehicle control capabilities from live telemetry and specs."""
+        center = np.asarray(body.body_center, dtype=float)
+        pos = np.asarray(state.position, dtype=float)
+        r = float(np.linalg.norm(pos - center))
+        if body.mu > 0.0 and r > 1.0:
+            gravity = float(body.mu) / (r * r)
+        else:
+            gravity = float(body.surface_gravity)
+        gravity = max(gravity, 0.05)
+
+        mass = max(float(state.mass), 1.0)
+        dry_mass = max(float(state.dry_mass), 1.0)
+        avail = float(
+            state.available_thrust if state.available_thrust > 0.0 else state.max_thrust
+        )
+        avail = max(avail, 1e-6)
+        isp = max(float(state.specific_impulse), 1.0)
+        ve = isp * _G0
+
+        u_min_plan, u_max_plan = propulsion.planning_bounds(throttle_margin)
+        a_min = propulsion.min_throttle * avail / mass
+        a_max = propulsion.max_throttle * avail / mass
+        a_min_plan = u_min_plan * avail / mass
+        a_max_plan = u_max_plan * avail / mass
+        twr_min = a_min / gravity
+        twr_max = a_max / gravity
+        can_hover = bool(a_min_plan < gravity < a_max_plan)
+
+        # KSP vessel frame: +X pitch, +Y roll/nose, +Z yaw.
+        moi = state.moment_of_inertia
+        ix = float(moi.x)
+        iz = float(moi.z)
+        if ix > 0.0 and iz > 0.0:
+            no_eng = (
+                state.available_reaction_wheel_torque,
+                state.available_rcs_torque,
+                state.available_control_surface_torque,
+            )
+            all_pairs = (*no_eng, state.available_engine_torque)
+            tau_pow_x = max(
+                sum(_axis_torque(p, 0) for p in all_pairs),
+                float(powered_pitch_torque_nm or 0.0),
+            )
+            tau_pow_z = max(
+                sum(_axis_torque(p, 2) for p in all_pairs),
+                float(powered_pitch_torque_nm or 0.0),
+            )
+            tau_cst_x = sum(_axis_torque(p, 0) for p in no_eng)
+            tau_cst_z = sum(_axis_torque(p, 2) for p in no_eng)
+            alpha_att_powered = min(tau_pow_x / ix, tau_pow_z / iz)
+            alpha_att_coast = min(tau_cst_x / ix, tau_cst_z / iz)
+        else:
+            alpha_att_powered = 0.0
+            alpha_att_coast = 0.0
+
+        omega_rad = math.radians(envelope.max_angular_rate_deg_s)
+        if alpha_att_powered > 0.0:
+            t_brake = omega_rad / (2.0 * alpha_att_powered)
+            t_smooth = (
+                float(autopilot_smoothing_s)
+                if autopilot_smoothing_s is not None
+                else min(max(2.0 * t_brake, 0.08), 0.25)
+            )
+            t_smooth = max(t_smooth, 0.0)
+            tau_att = min(max(t_brake + t_smooth, 0.10), 1.50)
+        else:
+            t_brake = 0.5 * math.radians(envelope.terminal_max_tilt_deg) / max(omega_rad, 1e-3)
+            t_smooth = (
+                float(autopilot_smoothing_s)
+                if autopilot_smoothing_s is not None
+                else min(max(t_brake, 0.08), 0.20)
+            )
+            t_smooth = max(t_smooth, 0.0)
+            tau_att = max(t_brake + t_smooth, 0.12)
+        tau_thr = (propulsion.max_throttle - propulsion.min_throttle) / (
+            2.0 * propulsion.max_throttle_rate
+        )
+
+        raw_margin = 1.15 * envelope.max_angular_rate_deg_s * max(t_brake, t_smooth)
+        max_margin = 0.22 * max(envelope.max_tilt_deg - envelope.terminal_max_tilt_deg, 0.0)
+        cmd_tilt_margin_deg = min(raw_margin, max_margin)
+        cmd_max_tilt_deg = max(
+            envelope.max_tilt_deg - cmd_tilt_margin_deg,
+            envelope.terminal_max_tilt_deg,
+        )
+        plan_max_tilt_deg = min(
+            envelope.plan_max_tilt_deg,
+            max(cmd_max_tilt_deg - 0.5, envelope.terminal_max_tilt_deg),
+        )
+
+        a_brake_plan = max(a_max_plan * math.cos(math.radians(plan_max_tilt_deg)) - gravity, 0.0)
+        a_brake_max = max(a_max - gravity, 0.0)
+        a_nom = max(gravity, a_min)
+        a_lat_plan = a_nom * math.tan(math.radians(plan_max_tilt_deg))
+        a_lat_term = a_nom * math.tan(math.radians(envelope.terminal_max_tilt_deg))
+
+        return cls(
+            gravity=gravity,
+            mass=mass,
+            dry_mass=dry_mass,
+            available_thrust=avail,
+            isp=isp,
+            exhaust_velocity=ve,
+            a_min=a_min,
+            a_max=a_max,
+            a_min_plan=a_min_plan,
+            a_max_plan=a_max_plan,
+            twr_min=twr_min,
+            twr_max=twr_max,
+            can_hover=can_hover,
+            alpha_att_powered=alpha_att_powered,
+            alpha_att_coast=alpha_att_coast,
+            t_brake=t_brake,
+            autopilot_smoothing_s=t_smooth,
+            tau_att=tau_att,
+            tau_thr=tau_thr,
+            cmd_tilt_margin_deg=cmd_tilt_margin_deg,
+            cmd_max_tilt_deg=cmd_max_tilt_deg,
+            plan_max_tilt_deg=plan_max_tilt_deg,
+            a_brake_plan=a_brake_plan,
+            a_brake_max=a_brake_max,
+            a_nom=a_nom,
+            a_lat_plan=a_lat_plan,
+            a_lat_term=a_lat_term,
+        )
 
 
 @dataclass(frozen=True)
@@ -240,15 +431,14 @@ def allocate_accel(
 ) -> tuple[float, np.ndarray, bool, bool]:
     """Allocate a desired thrust-acceleration vector inside engine & tilt limits.
 
-    Vertical acceleration is prioritized over lateral correction so a large
-    crossrange error never steals vertical support or tips the rocket past
-    *max_tilt_deg*:
+    Projects the horizontal component into the tilt cone *first* so vertical
+    braking saturation never starves lateral steering, then scales radially
+    into the throttle annulus ``[min_throttle, max_throttle]``:
 
-    1. Clamp ``az`` to ``[min_a, max_a]`` where ``min_a = min_throttle * T / m``
-       and ``max_a = max_throttle * T / m``.
-    2. Bound horizontal magnitude by both ``sqrt(max_a^2 - az^2)`` (thrust
-       sphere) and ``az * tan(max_tilt_deg)`` (tilt cone).
-    3. Compute final throttle magnitude clamped to ``[min_throttle, max_throttle]``.
+    1. If ``az_raw <= 0``, return minimum throttle straight up.
+    2. Bound horizontal magnitude by ``az_raw * tan(max_tilt_deg)``.
+    3. Uniformly scale ``(horiz, az_raw)`` into ``[a_min, a_max]`` so the
+       thrust direction (and thus lateral control authority) is preserved.
 
     Returns ``(throttle, unit_nose, tilt_clamped, throttle_clamped)``.
     """
@@ -263,29 +453,31 @@ def allocate_accel(
     tilt_clamped = False
 
     az_raw = float(vec[2])
-    az = min(max(az_raw, a_min), a_max)
-    if abs(az - az_raw) > 1e-9:
-        throttle_clamped = True
-
     horiz = np.array([float(vec[0]), float(vec[1])], dtype=float)
     h_raw = float(np.linalg.norm(horiz))
-    h_thrust_cap = math.sqrt(max(a_max * a_max - az * az, 0.0))
-    h_tilt_cap = max(az, 0.0) * math.tan(math.radians(max_tilt_deg))
-    h_cap = min(h_thrust_cap, h_tilt_cap)
+    if az_raw <= _EPS:
+        return float(min_throttle), _UP.copy(), h_raw > _EPS, True
 
-    if h_raw > h_cap and h_raw > _EPS:
-        if h_tilt_cap <= h_thrust_cap + 1e-9:
-            tilt_clamped = True
-        else:
-            throttle_clamped = True
-        horiz = horiz * (h_cap / h_raw)
+    h_cone_cap = az_raw * math.tan(math.radians(max_tilt_deg))
+    if h_raw > h_cone_cap and h_raw > _EPS:
+        horiz = horiz * (h_cone_cap / h_raw)
+        tilt_clamped = True
 
-    allocated = np.array([horiz[0], horiz[1], az], dtype=float)
-    alloc_mag = float(np.linalg.norm(allocated))
-    if alloc_mag <= _EPS:
+    vec_cone = np.array([horiz[0], horiz[1], az_raw], dtype=float)
+    mag_des = float(np.linalg.norm(vec_cone))
+    if mag_des <= _EPS:
         return float(min_throttle), _UP.copy(), tilt_clamped, True
 
-    unit_nose = allocated / alloc_mag
+    if mag_des > a_max:
+        alloc_mag = a_max
+        throttle_clamped = True
+    elif mag_des < a_min:
+        alloc_mag = a_min
+        throttle_clamped = True
+    else:
+        alloc_mag = mag_des
+
+    unit_nose = vec_cone / mag_des
     unit_nose, cone_clamped = _clamp_to_cone(unit_nose, max_tilt_deg)
     tilt_clamped = tilt_clamped or cone_clamped
 

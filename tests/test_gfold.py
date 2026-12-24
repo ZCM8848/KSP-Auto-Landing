@@ -163,3 +163,64 @@ def test_gfold_planner_async_lifecycle() -> None:
         assert planner.solve_count >= 1
     finally:
         planner.stop()
+
+
+def test_gfold_1km_descent_and_unbounded_speed() -> None:
+    cfg = GfoldConfig(
+        n_steps=30,
+        propulsion=PropulsionConstraints(min_throttle=0.40, max_throttle=0.95),
+        envelope=FlightEnvelope(
+            max_tilt_deg=15.0,
+            plan_tilt_margin_deg=2.5,
+            max_ascent_speed=None,
+            max_descent_speed=None,
+        ),
+        enforce_glide_slope=True,
+        terminal_upright_nodes=4,
+    )
+    solver = GfoldSolver(BODY, DRAG, config=cfg)
+    state = _state((100.0, 0.0, 900.0), (0.0, 0.0, -75.0), mass=24000.0)
+    target = TerminalTarget((0.0, 0.0, 20.0), (0.0, 0.0, -4.0))
+    sol = solver.solve(state, target=target)
+    assert sol.lossless_gap < 1e-3
+    assert np.linalg.norm(sol.plan.positions[-1] - np.asarray(target.position)) < 0.1
+
+
+def test_gfold_hoverslam_1km_bracketing() -> None:
+    """High-TWR hoverslam rocket (TWR_min > 1) solves cleanly from high-speed drop."""
+    cfg = GfoldConfig(enforce_glide_slope=True, terminal_upright_nodes=4)
+    solver = GfoldSolver(BODY, DRAG, config=cfg)
+    state = _state((40.0, 0.0, 420.0), (-2.0, 0.0, -75.0), mass=14000.0)
+    target = TerminalTarget((0.0, 0.0, 15.0), (0.0, 0.0, -4.0))
+    sol = solver.solve(state, target=target)
+    assert sol.lossless_gap < 1e-3
+    assert np.linalg.norm(sol.plan.positions[-1] - np.asarray(target.position)) < 0.15
+
+
+def test_gfold_planner_cold_refresh_skips_warm_start() -> None:
+    solver = GfoldSolver(BODY, DRAG, config=GfoldConfig(enforce_glide_slope=True))
+    planner = GfoldPlanner(solver)
+    planner.start()
+    try:
+        target = TerminalTarget((0.0, 0.0, 20.0), (0.0, 0.0, -4.0))
+        planner.refresh(
+            _state((100.0, 0.0, 900.0), (0.0, 0.0, -20.0), mass=24000.0, ut=10.0),
+            target=target,
+            use_warm_start=False,
+        )
+        deadline = time.monotonic() + 5.0
+        while planner.solve_count < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert planner.solve_count == 1
+        planner.refresh(
+            _state((90.0, 0.0, 600.0), (0.0, 0.0, -65.0), mass=24000.0, ut=15.0),
+            target=target,
+            use_warm_start=False,
+        )
+        deadline = time.monotonic() + 5.0
+        while planner.solve_count < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert planner.solve_count == 2
+        assert planner.last_error is None
+    finally:
+        planner.stop()
