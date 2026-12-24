@@ -150,13 +150,19 @@ def _resolve_beta(
     if manual_beta is not None:
         return float(manual_beta)
     if space_center is not None and getattr(space_center, "far_available", False):
-        beta = float(getattr(flight, "ballistic_coefficient", 0.0))
-        # FAR reports 0 when the vessel is at rest (or flying with no drag),
-        # so a non-positive value is not a usable coefficient — fall through
-        # to the simulated-force estimate instead of returning 0 (which would
-        # later divide by zero in ``LiftDragModel.from_drag_spec``).
-        if math.isfinite(beta) and beta > 0.0:
-            return beta
+        q_now = getattr(flight, "dynamic_pressure", None)
+        low_q = (
+            isinstance(q_now, (int, float))
+            and not isinstance(q_now, bool)
+            and q_now < 50.0
+        )
+        if not (low_q and mass is not None):
+            beta = float(getattr(flight, "ballistic_coefficient", 0.0))
+            # FAR reports 0 when the vessel is at rest (or flying with no drag),
+            # and bogus low-speed values on the launchpad from micro-jitter.
+            # Fall through to the simulated-force estimate in either case.
+            if math.isfinite(beta) and beta > 0.0:
+                return beta
     if mass is None:
         raise ValueError(
             "Cannot determine ballistic coefficient: "

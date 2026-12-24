@@ -114,3 +114,12 @@ def test_reference_frame_switches_on_change() -> None:
     # 回切 b → a，确保双向切换都生效
     controls.apply(target_direction=(1.0, 0.0, 0.0), reference_frame=frame_a)
     assert vessel.auto_pilot.reference_frame is frame_a
+
+
+def test_apply_brakes_forwards() -> None:
+    vessel = FakeVessel()
+    controls = VesselControls(vessel)
+    controls.apply(brakes=True)
+    assert vessel.control.brakes is True
+    controls.apply(brakes=False)
+    assert vessel.control.brakes is False

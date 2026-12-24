@@ -243,6 +243,7 @@ class VesselControls:
         rcs: bool | None = None,
         legs: bool | None = None,
         gear: bool | None = None,
+        brakes: bool | None = None,
     ) -> None:
         """Apply a set of control commands in a single call.
 
@@ -273,6 +274,7 @@ class VesselControls:
             rcs: RCS state toggle.
             legs: Landing-legs deployment toggle.
             gear: Landing-gear/wheels deployment toggle.
+            brakes: Brakes / deployable aero-surface (e.g. grid fins) toggle.
 
         Raises:
             ValueError: if *target_direction* is given but
@@ -297,6 +299,8 @@ class VesselControls:
                 self.legs = legs
             if gear is not None:
                 self.gear = gear
+            if brakes is not None:
+                self.brakes = brakes
             if target_direction is not None:
                 self._point_at(
                     target_direction,

@@ -292,6 +292,28 @@ def test_sample_drag_spec_far_zero_beta_falls_back() -> None:
     LiftDragModel.from_drag_spec(spec, mass_ref=30000.0)
 
 
+def test_sample_drag_spec_far_low_q_falls_back() -> None:
+    """FAR reporting a positive beta at near-zero dynamic pressure falls back."""
+    mock_body = MagicMock()
+    mock_body.equatorial_radius = float(R)
+    mock_body.atmosphere_depth = 70000.0
+    mock_body.position.return_value = (0.0, 0.0, -float(R))
+    mock_body.density_at.return_value = 1.0
+    far_proxy = MagicMock()
+    far_proxy.far_available = True
+    mock_flight = MagicMock()
+    mock_flight.ballistic_coefficient = 5446.0
+    mock_flight.dynamic_pressure = 0.2
+    mock_flight.simulate_aerodynamic_force_at.return_value = (0.0, 0.0, 500.0)
+
+    spec = sample_drag_spec(body=mock_body, flight=mock_flight,
+                            target_frame=MagicMock(), space_center=far_proxy,
+                            mass=28948.0, altitude_samples=32)
+    expected = 28948.0 * 1.0 * 300.0 * 300.0 / (2.0 * 500.0)
+    assert spec.ballistic_coefficient == pytest.approx(expected, rel=1e-9)
+    mock_flight.simulate_aerodynamic_force_at.assert_called_once()
+
+
 def test_sample_drag_spec_uses_local_sea_level_radius() -> None:
     """sample_drag_spec accepts lat/lon and computes a location-aware sea-level radius."""
     mock_body = MagicMock()

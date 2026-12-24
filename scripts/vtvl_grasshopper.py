@@ -332,6 +332,7 @@ def main(argv: list[str] | None = None) -> int:
                 "ang_rate_deg_s",
                 "engine_lit",
                 "legs",
+                "brakes",
                 "plan_tgo",
                 "tilt_clamped",
                 "thr_clamped",
@@ -364,6 +365,7 @@ def main(argv: list[str] | None = None) -> int:
                 reference_frame=frame,
                 rcs=True,
                 legs=True,
+                brakes=False,
             )
 
             vessel_length = _sample_vessel_length(b, float(s0.surface_altitude))
@@ -381,7 +383,20 @@ def main(argv: list[str] | None = None) -> int:
                 f"TWR_sl={s_armed.available_thrust / (s_armed.mass * 9.80665):.3f}"
             )
 
-            body_spec, drag_spec = b.sample_predictor_specs(mass=float(s_armed.mass))
+            body_ref = b.body_spec
+            g_ref = max(body_ref.surface_gravity, 0.1)
+            atmo_depth = float(b.raw.orbit.body.atmosphere_depth)
+            beta_ref_alt = min(
+                max(0.5 * base_cfg.hop_altitude, 100.0),
+                0.25 * atmo_depth if atmo_depth > 0.0 else 5000.0,
+            )
+            v_char = math.sqrt(2.0 * g_ref * base_cfg.hop_altitude)
+            beta_ref_speed = min(max(0.55 * v_char, 30.0), 250.0)
+            body_spec, drag_spec = b.sample_predictor_specs(
+                mass=float(s_armed.mass),
+                beta_ref_altitude=beta_ref_alt,
+                beta_ref_speed=beta_ref_speed,
+            )
             caps_init = VehicleCapabilities.from_state(
                 body_spec,
                 s_armed,
@@ -460,6 +475,7 @@ def main(argv: list[str] | None = None) -> int:
             last_plan_draw_wall = -1.0
             last_trail_wall = -1.0
             last_phase: HopPhase | None = None
+            last_brakes: bool | None = False
 
             stats: dict[str, Any] = {
                 "initial_parts": initial_parts,
@@ -519,7 +535,15 @@ def main(argv: list[str] | None = None) -> int:
                         reference_frame=frame,
                         rcs=cmd.rcs,
                         legs=cmd.legs,
+                        brakes=cmd.brakes,
                     )
+                    if cmd.brakes is not None and cmd.brakes != last_brakes:
+                        state_label = "DEPLOYED" if cmd.brakes else "STOWED"
+                        print(
+                            f"[{t_elapsed:5.1f}s] Aero brakes/grid fins -> {state_label}",
+                            flush=True,
+                        )
+                        last_brakes = cmd.brakes
 
                     h_agl = float(s.position.z) - pad_z
                     divert = math.hypot(float(s.position.x), float(s.position.y))
@@ -596,6 +620,7 @@ def main(argv: list[str] | None = None) -> int:
                                 f"{ang_rate:.3f}",
                                 int(cmd.engine_lit),
                                 -1 if cmd.legs is None else int(cmd.legs),
+                                -1 if cmd.brakes is None else int(cmd.brakes),
                                 f"{plan_tgo:.2f}" if math.isfinite(plan_tgo) else "",
                                 int(cmd.guarded.tilt_clamped),
                                 int(cmd.guarded.throttle_clamped),

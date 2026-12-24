@@ -144,6 +144,29 @@ LUNAR_LANDER = VehicleSpec(
 )
 
 
+VTVL_GRIDFIN = VehicleSpec(
+    name="VTVLGridFin",
+    body=KERBIN_BODY,
+    drag=DragSpec(
+        ballistic_coefficient=28948.0 / 0.22,
+        density_alts=ALTS,
+        density_vals=DENS,
+        body_center=KERBIN_BODY.body_center,
+        sea_level_radius=1600000.0,
+        cd_area=0.22,
+    ),
+    mass=28948.0,
+    dry_mass=3840.7,
+    avail_thrust=432289.0,
+    isp=307.5,
+    pad_z=6.79,
+    vessel_length=11.4,
+    moi_perp=1.857e5,
+    rw_torque=1000.0,
+    eng_torque=3.4e5,
+)
+
+
 def _make_state(
     veh: VehicleSpec,
     ut: float,
@@ -460,3 +483,139 @@ def test_adaptive_lunar_lander_1km_coast_relight() -> None:
         max_sim_s=200.0,
     )
     _assert_clean_landing(res, expected_restarts=1, alt_target=1000.0, alt_tol=80.0)
+
+
+def test_coast_relight_5km_closed_loop_simulation() -> None:
+    """5000 m / 100 m coast-relight hop on grid-fin VTVL lands cleanly with 1 restart."""
+    res = _run_closed_loop(
+        VTVL_GRIDFIN,
+        mode=HopMode.COAST_RELIGHT,
+        altitude=5000.0,
+        divert_xy=(100.0, 0.0),
+        max_sim_s=200.0,
+    )
+    _assert_clean_landing(res, expected_restarts=1, alt_target=5000.0, alt_tol=150.0)
+
+
+def test_coast_holds_retrograde_and_triggers_attitude_divergence_relight() -> None:
+    """High-altitude descending coast holds retrograde and relights on divergence."""
+    from recovery.guidance.gfold import GfoldSolution
+    from recovery.guidance.plan import Plan
+
+    cfg = GrasshopperConfig(
+        mode=HopMode.COAST_RELIGHT,
+        hop_altitude=5000.0,
+        divert_xy=(100.0, 0.0),
+        propulsion=PropulsionConstraints(min_throttle=0.40, max_throttle=0.95, max_restarts=1),
+        envelope=FlightEnvelope(max_tilt_deg=15.0, plan_tilt_margin_deg=2.5),
+        vessel_length=VTVL_GRIDFIN.vessel_length,
+    )
+    mission = GrasshopperMission(VTVL_GRIDFIN.body, VTVL_GRIDFIN.drag, config=cfg)
+
+    class _StubDescent:
+        def __init__(self, sol: GfoldSolution) -> None:
+            self._sol = sol
+            self.last_error: str | None = None
+
+        def reset(self) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def refresh(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def latest_plan(self) -> Plan | None:
+            return self._sol.plan
+
+        def latest_solution(self) -> GfoldSolution | None:
+            return self._sol
+
+    tilt_rad = math.radians(12.0)
+    plan = Plan(
+        t0_ut=10.0,
+        times=np.array([0.0, 25.0], dtype=float),
+        positions=np.array([[100.0, 0.0, 4000.0], [90.0, 0.0, 3900.0]], dtype=float),
+        velocities=np.array([[-10.0, 0.0, -80.0], [-10.0, 0.0, -70.0]], dtype=float),
+        thrusts=np.array(
+            [
+                [
+                    math.sin(tilt_rad) * 200000.0,
+                    0.0,
+                    math.cos(tilt_rad) * 200000.0,
+                ],
+                [0.0, 0.0, 200000.0],
+            ],
+            dtype=float,
+        ),
+        masses=np.array([22000.0, 21900.0], dtype=float),
+    )
+    stub_sol = GfoldSolution(
+        plan=plan,
+        tf=40.0,
+        fuel_used=500.0,
+        lossless_gap=0.0,
+        solve_time_ms=10.0,
+        solver_name="STUB",
+        slack_violation=0.0,
+    )
+    stub_descent = _StubDescent(stub_sol)
+    mission._descent = stub_descent  # type: ignore[assignment]
+    mission._injected_descent = stub_descent  # type: ignore[assignment]
+
+    pad_state = _make_state(
+        VTVL_GRIDFIN,
+        0.0,
+        np.array([0.0, 0.0, VTVL_GRIDFIN.pad_z]),
+        np.zeros(3),
+        VTVL_GRIDFIN.mass,
+        np.array([0.0, 0.0, 1.0]),
+        0.0,
+    )
+    try:
+        mission.start(pad_state)
+        cmd_pad = mission.step(pad_state, dt=0.02)
+        assert cmd_pad.phase == HopPhase.PAD_CLEAR
+        assert cmd_pad.brakes is False
+
+        mission._phase = HopPhase.COAST  # noqa: SLF001
+
+        # High-speed upward coast far from apogee keeps aero brakes stowed.
+        vel_up = np.array([0.0, 0.0, 120.0], dtype=float)
+        pos_up = np.array([0.0, 0.0, VTVL_GRIDFIN.pad_z + 3500.0], dtype=float)
+        up_state = _make_state(
+            VTVL_GRIDFIN, 5.0, pos_up, vel_up, 22000.0, np.array([0.0, 0.0, 1.0]), 0.0
+        )
+        cmd_up = mission.step(up_state, dt=0.02)
+        assert cmd_up.phase == HopPhase.COAST
+        assert cmd_up.brakes is False
+
+        # Well above relight altitude with small sideways drift: must hold
+        # retrograde (-x opposing vx=+10), not +12 deg plan thrust, and deploy brakes.
+        vel = np.array([10.0, 0.0, -80.0], dtype=float)
+        retro = -vel / float(np.linalg.norm(vel))
+        pos = np.array([0.0, 0.0, VTVL_GRIDFIN.pad_z + 4000.0], dtype=float)
+        coast_state = _make_state(VTVL_GRIDFIN, 10.0, pos, vel, 22000.0, retro, 0.0)
+        cmd = mission.step(coast_state, dt=1.0)
+        assert cmd.phase == HopPhase.COAST
+        assert not cmd.engine_lit
+        assert cmd.brakes is True
+        assert cmd.nose[0] < -0.05
+        assert abs(cmd.guarded.tilt_deg - tilt_angle_deg(retro)) < 1.0
+
+        # Large attitude divergence near cmd_max_tilt_deg must trigger Gate 5 relight.
+        assert mission.derived is not None
+        bad_tilt = math.radians(mission.derived.cmd_max_tilt_deg * 0.94)
+        bad_nose = np.array([math.sin(bad_tilt), 0.0, math.cos(bad_tilt)], dtype=float)
+        bad_state = _make_state(VTVL_GRIDFIN, 10.5, pos, vel, 22000.0, bad_nose, 0.0)
+        cmd_div = mission.step(bad_state, dt=0.02)
+        assert cmd_div.phase == HopPhase.POWERED_DESCENT
+        assert cmd_div.engine_lit
+        assert cmd_div.brakes is True
+        assert cmd_div.restarts_used == 1
+    finally:
+        mission.close()

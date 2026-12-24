@@ -34,7 +34,9 @@ from .constraints import (
     PropulsionConstraints,
     Vec3,
     VehicleCapabilities,
+    _clamp_to_cone,
     allocate_accel,
+    tilt_angle_deg,
 )
 from .gfold import GfoldConfig, GfoldPlanner, GfoldSolver
 from .plan import Plan, TerminalTarget
@@ -247,6 +249,7 @@ class MissionCommand:
     desired_velocity: Vec3 | None = None
     restarts_used: int = 0
     solver_error: str | None = None
+    brakes: bool | None = None
 
 
 def _available_thrust(state: FlightState) -> float:
@@ -368,6 +371,24 @@ def predict_ballistic_apogee(
         r, v = r_next, v_next
         t += h
     return max(float(r[2]) - float(pad_z), 0.0), r[:2].copy(), t
+
+
+def _coast_aero_nose(vel: np.ndarray, *, max_tilt_deg: float) -> Vec3:
+    """Compute a zero-AoA aerodynamic attitude clamped inside *max_tilt_deg*.
+
+    Holds prograde while ascending and retrograde while descending so top
+    grid fins stabilize at near-zero angle of attack, blending smoothly through
+    vertical near apogee.
+    """
+    speed = float(np.linalg.norm(vel))
+    if speed <= 5.0:
+        return (0.0, 0.0, 1.0)
+    u = (vel / speed) if float(vel[2]) > 0.0 else (-vel / speed)
+    if speed < 15.0:
+        alpha = (speed - 5.0) / 10.0
+        u = (1.0 - alpha) * _UP + alpha * u
+    clamped, _ = _clamp_to_cone(u, max_tilt_deg)
+    return (float(clamped[0]), float(clamped[1]), float(clamped[2]))
 
 
 def _predict_hoverslam_ignition(
@@ -551,6 +572,7 @@ def _derive_mission_params(
     cfg: GrasshopperConfig,
     *,
     pad_z: float,
+    include_meco: bool = True,
 ) -> DerivedMissionParams:
     caps = VehicleCapabilities.from_state(
         body,
@@ -610,7 +632,7 @@ def _derive_mission_params(
     meco_target: TerminalTarget | None = None
     meco_h_agl = float(cfg.hop_altitude)
     meco_t_up = 0.0
-    if cfg.mode == HopMode.COAST_RELIGHT:
+    if include_meco and cfg.mode == HopMode.COAST_RELIGHT:
         meco_target, meco_h_agl, meco_t_up = _compute_meco_target(
             body,
             drag,
@@ -861,6 +883,7 @@ class GrasshopperMission:
         self._restarts_used = 0
         self._was_lit = False
         self._legs_cmd: bool | None = True
+        self._brakes_cmd = False
         self._started = False
 
     @property
@@ -895,7 +918,9 @@ class GrasshopperMission:
     def restarts_used(self) -> int:
         return self._restarts_used
 
-    def _build_planners(self, plan_max_tilt_deg: float) -> tuple[GfoldPlanner, GfoldPlanner]:
+    def _build_planners(
+        self, plan_max_tilt_deg: float, *, can_hover: bool = True
+    ) -> tuple[GfoldPlanner, GfoldPlanner]:
         env_plan = replace(
             self._config.envelope,
             plan_tilt_margin_deg=max(
@@ -905,7 +930,9 @@ class GrasshopperMission:
         if self._injected_ascent is not None:
             ascent = self._injected_ascent
         else:
-            asc_upright = 1 if self._config.mode == HopMode.COAST_RELIGHT else 3
+            asc_upright = (
+                3 if (can_hover or self._config.mode == HopMode.CONTINUOUS) else 1
+            )
             asc_cfg = GfoldConfig(
                 n_steps=self._config.n_steps,
                 propulsion=self._config.propulsion,
@@ -994,8 +1021,20 @@ class GrasshopperMission:
     def _refresh_gate_for_mass(self, state: FlightState) -> None:
         pad_z = float(self._pad_pos[2])
         derived = _derive_mission_params(
-            self._body, self._drag, state, self._config, pad_z=pad_z
+            self._body,
+            self._drag,
+            state,
+            self._config,
+            pad_z=pad_z,
+            include_meco=False,
         )
+        if self._derived is not None:
+            derived = replace(
+                derived,
+                meco_target=self._derived.meco_target,
+                meco_h_agl=self._derived.meco_h_agl,
+                meco_t_up=self._derived.meco_t_up,
+            )
         self._apply_derived(derived)
 
     def start(self, initial_state: FlightState) -> None:
@@ -1027,7 +1066,9 @@ class GrasshopperMission:
             else self._apex_target
         )
 
-        self._ascent, self._descent = self._build_planners(derived.plan_max_tilt_deg)
+        self._ascent, self._descent = self._build_planners(
+            derived.plan_max_tilt_deg, can_hover=derived.capabilities.can_hover
+        )
         self._guard.reset(initial_nose=(0.0, 0.0, 1.0), initial_throttle=0.0, engine_lit=False)
         self._ascent.reset()
         self._descent.reset()
@@ -1046,6 +1087,7 @@ class GrasshopperMission:
         self._restarts_used = 0
         self._was_lit = False
         self._legs_cmd = True
+        self._brakes_cmd = False
         self._started = True
 
     def close(self) -> None:
@@ -1165,6 +1207,21 @@ class GrasshopperMission:
                 self._legs_cmd = True
         return self._legs_cmd
 
+    def _update_brakes(self, *, vz: float, t_to_apex: float | None = None) -> bool:
+        """Keep deployable aero surfaces stowed on ascent, deployed for descent."""
+        if self._phase in (
+            HopPhase.PRELAUNCH,
+            HopPhase.PAD_CLEAR,
+            HopPhase.ASCENT_DIVERT,
+        ):
+            self._brakes_cmd = False
+        elif self._phase == HopPhase.COAST:
+            if vz <= 0.0 or (t_to_apex is not None and t_to_apex <= 2.0):
+                self._brakes_cmd = True
+        else:
+            self._brakes_cmd = True
+        return self._brakes_cmd
+
     def _record_lit_transition(self, engine_lit: bool) -> None:
         if engine_lit and not self._was_lit:
             if self._phase in (HopPhase.POWERED_DESCENT, HopPhase.COAST):
@@ -1179,6 +1236,7 @@ class GrasshopperMission:
         h_agl: float,
         pos: np.ndarray,
         vel: np.ndarray,
+        aero_nose: Vec3 | None = None,
     ) -> tuple[bool, bool, Vec3 | None]:
         """Evaluate predictive relight gates and pre-align attitude during coast.
 
@@ -1193,26 +1251,21 @@ class GrasshopperMission:
         if sol is not None:
             self._last_solve_s = min(max(sol.solve_time_ms / 1000.0, 0.10), 0.50)
 
-        prealign_nose: Vec3 | None = None
         sol_fresh = False
         if sol is not None:
             sol_fresh = abs(now_ut - sol.plan.t0_ut) <= max(
                 2.0 * self._config.replan_period + 0.8, 1.5
             )
-            should_prealign = (
-                (float(vel[2]) <= 0.0)
-                if caps.can_hover
-                else (sol.plan.t0_ut - now_ut <= max(3.0 * caps.tau_att, 2.0))
-            )
-            if should_prealign:
-                t0_thrust = np.asarray(sol.plan.thrusts[0], dtype=float)
-                t0_norm = float(np.linalg.norm(t0_thrust))
-                if t0_norm > 1e-6:
-                    u0_dir = t0_thrust / t0_norm
-                    prealign_nose = (float(u0_dir[0]), float(u0_dir[1]), float(u0_dir[2]))
+
+        t_prealign = max(
+            3.0 * caps.tau_att,
+            math.radians(self._derived.plan_max_tilt_deg)
+            / math.radians(self._config.envelope.max_angular_rate_deg_s)
+            + 2.0 * caps.tau_att,
+        )
 
         if float(vel[2]) >= 0.0 or h_agl <= self._derived.h_gate:
-            return False, False, prealign_nose
+            return False, False, None
 
         t_guard = max(2.0 * caps.tau_att + self._config.replan_period, 0.8)
         r_la, v_la = propagate_ballistic_for(
@@ -1231,6 +1284,13 @@ class GrasshopperMission:
         gate_braking = dh_la <= h_stop_need
 
         if not caps.can_hover:
+            prealign_nose: Vec3 | None = None
+            if sol is not None and sol.plan.t0_ut - now_ut <= t_prealign:
+                t0_thrust = np.asarray(sol.plan.thrusts[0], dtype=float)
+                t0_norm = float(np.linalg.norm(t0_thrust))
+                if t0_norm > 1e-6:
+                    u0_dir = t0_thrust / t0_norm
+                    prealign_nose = (float(u0_dir[0]), float(u0_dir[1]), float(u0_dir[2]))
             # Predictive hoverslam ignition: fire right at the precomputed t0.
             hs_ready = (
                 sol is not None
@@ -1278,28 +1338,72 @@ class GrasshopperMission:
         )
         gate_lateral = r_xy_la > r_xy_min and t_lat_need >= 0.85 * t_burn_est
 
+        # Pre-align only shortly before relight so high-q coast stays near zero AoA.
+        u_lo, u_hi = self._config.propulsion.planning_bounds(self._config.throttle_margin)
+        u_span = max(u_hi - u_lo, 1e-3)
+        u_trig = u_lo + self._config.relight_throttle_fraction * u_span
+        a_trig = max(
+            u_trig * _available_thrust(state) / max(float(state.mass), 1.0) - caps.gravity,
+            0.5 * caps.a_brake_plan,
+            0.5,
+        )
+        dh = max(h_agl - self._derived.h_gate, 0.0)
+        v_dn = max(-float(vel[2]), 0.0)
+        margin = max(2.0 * a_trig * dh + self._derived.v_gate**2 - v_dn * v_dn, 0.0)
+        t_to_relight = (
+            -v_dn
+            + math.sqrt(v_dn * v_dn + caps.gravity * margin / (caps.gravity + a_trig))
+        ) / caps.gravity
+        approaching_lateral = sol_fresh and r_xy_la > r_xy_min and (
+            r_xy_la >= 0.70 * dh_la * tan_gs or t_lat_need >= 0.70 * t_burn_est
+        )
+        prealign_nose = None
+        if sol is not None and (t_to_relight <= t_prealign or approaching_lateral):
+            t0_thrust = np.asarray(sol.plan.thrusts[0], dtype=float)
+            t0_norm = float(np.linalg.norm(t0_thrust))
+            if t0_norm > 1e-6:
+                u0_dir = t0_thrust / t0_norm
+                prealign_nose = (float(u0_dir[0]), float(u0_dir[1]), float(u0_dir[2]))
+
         # Gate 4: optimal G-FOLD ignition window.
         gate_optimal = False
         if sol_fresh and sol is not None and sol.slack_violation < 1.0:
-            if not caps.can_hover:
-                # Hoverslam rockets ignite immediately upon entering the feasible window.
-                gate_optimal = True
-            else:
-                t_mag = np.linalg.norm(sol.plan.thrusts, axis=1)
-                avail = _available_thrust(state)
-                u_arr = t_mag / max(avail, 1e-6)
-                u0 = float(u_arr[0])
-                u_mean = float(np.mean(u_arr))
-                u_lo, u_hi = self._config.propulsion.planning_bounds(
-                    self._config.throttle_margin
-                )
-                u_span = max(u_hi - u_lo, 1e-3)
-                gate_optimal = (
-                    u0 >= u_lo + self._config.relight_throttle_fraction * u_span
-                    and u_mean >= u_lo + 0.45 * u_span
-                )
+            t_mag = np.linalg.norm(sol.plan.thrusts, axis=1)
+            avail = _available_thrust(state)
+            u_arr = t_mag / max(avail, 1e-6)
+            u0 = float(u_arr[0])
+            u_mean = float(np.mean(u_arr))
+            gate_optimal = (
+                u0 >= u_lo + self._config.relight_throttle_fraction * u_span
+                and u_mean >= u_lo + 0.45 * u_span
+            )
 
-        if gate_braking:
+        # Gate 5: attitude-divergence safety relight to restore engine gimbal authority.
+        gate_attitude = False
+        if float(vel[2]) < -5.0:
+            cmd_ref = (
+                prealign_nose
+                if prealign_nose is not None
+                else (aero_nose if aero_nose is not None else (0.0, 0.0, 1.0))
+            )
+            ref_arr = np.asarray(cmd_ref, dtype=float)
+            ref_n = float(np.linalg.norm(ref_arr))
+            ref_u = ref_arr / ref_n if ref_n > 1e-6 else _UP
+            dir_arr = np.asarray(state.direction, dtype=float)
+            dir_n = float(np.linalg.norm(dir_arr))
+            dir_u = dir_arr / dir_n if dir_n > 1e-6 else _UP
+            body_tilt = tilt_angle_deg(dir_u)
+            cmd_ref_tilt = tilt_angle_deg(ref_u)
+            att_err_deg = math.degrees(
+                math.acos(float(np.clip(np.dot(dir_u, ref_u), -1.0, 1.0)))
+            )
+            gate_attitude = (
+                body_tilt >= 0.88 * self._derived.cmd_max_tilt_deg
+                and body_tilt >= cmd_ref_tilt + 2.0
+                and att_err_deg >= max(caps.cmd_tilt_margin_deg, 3.0)
+            )
+
+        if gate_braking or gate_attitude:
             return True, sol_fresh, prealign_nose
         if sol_fresh and (gate_glideslope or gate_lateral or gate_optimal):
             return True, True, prealign_nose
@@ -1336,6 +1440,7 @@ class GrasshopperMission:
         des_p: Vec3 | None = None
         des_v: Vec3 | None = None
         solver_err: str | None = None
+        t_to_apex_coast: float | None = None
 
         if self._phase == HopPhase.PAD_CLEAR:
             engine_lit = True
@@ -1417,6 +1522,15 @@ class GrasshopperMission:
                     raw_throttle = 0.0
                     raw_nose = (0.0, 0.0, 1.0)
                     self._phase = HopPhase.COAST
+                elif self._derived.capabilities.can_hover:
+                    t_settle_meco = max(3.0 * self._derived.capabilities.tau_att, 1.5)
+                    near_meco_xy = lat_err <= lat_tol and (
+                        rem <= t_settle_meco
+                        or pred_apogee_agl >= 0.94 * self._config.hop_altitude
+                    )
+                    if near_meco_xy or pred_apogee_agl >= 0.98 * self._config.hop_altitude:
+                        raw_nose = (0.0, 0.0, 1.0)
+                        tilt_override = self._config.envelope.terminal_max_tilt_deg
             else:
                 apex_err = float(
                     np.linalg.norm(pos - np.asarray(self._apex_target.position, dtype=float))
@@ -1482,12 +1596,18 @@ class GrasshopperMission:
         elif self._phase == HopPhase.COAST:
             engine_lit = False
             raw_throttle = 0.0
-            raw_nose = (0.0, 0.0, 1.0)
+            aero_nose: Vec3 = (
+                _coast_aero_nose(vel, max_tilt_deg=self._derived.cmd_max_tilt_deg)
+                if (self._drag is not None and _density_at(self._drag, pos) > 1e-5)
+                else (0.0, 0.0, 1.0)
+            )
+            raw_nose = aero_nose
             solver_err = self._descent.last_error
 
             _, _, t_to_apex = predict_ballistic_apogee(
                 self._body, self._drag, pos, vel, float(state.mass), pad_z, dt=0.1
             )
+            t_to_apex_coast = t_to_apex
             caps_c = self._derived.capabilities
             if caps_c.can_hover:
                 if (
@@ -1555,7 +1675,12 @@ class GrasshopperMission:
                     self._last_replan_ut = now_ut
 
             should_relight, use_sol_plan, prealign_nose = self._evaluate_coast_relight(
-                state, now_ut=now_ut, h_agl=h_agl, pos=pos, vel=vel
+                state,
+                now_ut=now_ut,
+                h_agl=h_agl,
+                pos=pos,
+                vel=vel,
+                aero_nose=aero_nose,
             )
             if prealign_nose is not None:
                 raw_nose = prealign_nose
@@ -1690,6 +1815,7 @@ class GrasshopperMission:
             max_tilt_deg=tilt_override,
         )
         legs_cmd = self._update_legs(h_agl, float(vel[2]))
+        brakes_cmd = self._update_brakes(vz=float(vel[2]), t_to_apex=t_to_apex_coast)
         return MissionCommand(
             phase=self._phase,
             throttle=guarded.throttle,
@@ -1704,4 +1830,5 @@ class GrasshopperMission:
             desired_velocity=des_v,
             restarts_used=self._restarts_used,
             solver_error=solver_err,
+            brakes=brakes_cmd,
         )
