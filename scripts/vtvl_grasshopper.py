@@ -25,6 +25,17 @@ from typing import Any
 import numpy as np
 
 from recovery import ConnectionManager, FlightState, FramePacer
+from recovery.data.targets import (
+    LAUNCHPAD_JNSQ,
+    LAUNCHPAD_STOCK,
+    LZ1_JNSQ,
+    LZ1_STOCK,
+    LZ2_JNSQ,
+    LZ2_STOCK,
+    LZ3_JNSQ,
+    LZ3_STOCK,
+    VAB_A_JNSQ,
+)
 from recovery.guidance import (
     FlightEnvelope,
     GrasshopperConfig,
@@ -208,7 +219,20 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--vessel", default="VTVL", help="Target vessel name (default: VTVL)")
     parser.add_argument("--altitude", type=float, default=350.0, help="Hop apex AGL (m)")
-    parser.add_argument("--divert-x", type=float, default=100.0, help="Divert target X (m)")
+    parser.add_argument(
+        "--target",
+        choices=("pad", "launchpad", "lz1", "lz2", "lz3", "vab"),
+        default="pad",
+        help="Landing target preset (default: pad = launch location)",
+    )
+    parser.add_argument("--target-lat", type=float, default=None, help="Custom target lat (deg)")
+    parser.add_argument("--target-lon", type=float, default=None, help="Custom target lon (deg)")
+    parser.add_argument(
+        "--divert-x",
+        type=float,
+        default=None,
+        help="Divert target X (m); defaults to 100 for --target pad, 0 for remote LZ",
+    )
     parser.add_argument("--divert-y", type=float, default=0.0, help="Divert target Y (m)")
     parser.add_argument(
         "--mode",
@@ -292,6 +316,15 @@ def _print_report(
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if (args.target_lat is None) != (args.target_lon is None):
+        raise ValueError("must supply both --target-lat and --target-lon together")
+    custom_target = args.target_lat is not None and args.target_lon is not None
+    is_remote_target = custom_target or args.target != "pad"
+    divert_x = (
+        float(args.divert_x)
+        if args.divert_x is not None
+        else (0.0 if is_remote_target else 100.0)
+    )
     prop = PropulsionConstraints(
         min_throttle=args.min_throttle,
         max_throttle=args.max_throttle,
@@ -300,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
     base_cfg = GrasshopperConfig(
         mode=HopMode(args.mode),
         hop_altitude=args.altitude,
-        divert_xy=(args.divert_x, args.divert_y),
+        divert_xy=(divert_x, args.divert_y),
         hover_duration=args.hover_time,
         propulsion=prop,
         envelope=env,
@@ -348,7 +381,36 @@ def main(argv: list[str] | None = None) -> int:
             surface_flight = b.raw.flight(b.raw.surface_reference_frame)
             pad_lat = float(surface_flight.latitude)
             pad_lon = float(surface_flight.longitude)
-            km.register_target("vtvl", lon=pad_lon, lat=pad_lat)
+            is_jnsq = float(b.raw.orbit.body.equatorial_radius) > 1_000_000.0
+            if custom_target:
+                target_lat = float(args.target_lat)
+                target_lon = float(args.target_lon)
+                target_label = "custom"
+            elif args.target == "pad":
+                target_lat, target_lon = pad_lat, pad_lon
+                target_label = "pad"
+            else:
+                site_map = (
+                    {
+                        "launchpad": LAUNCHPAD_JNSQ,
+                        "lz1": LZ1_JNSQ,
+                        "lz2": LZ2_JNSQ,
+                        "lz3": LZ3_JNSQ,
+                        "vab": VAB_A_JNSQ,
+                    }
+                    if is_jnsq
+                    else {
+                        "launchpad": LAUNCHPAD_STOCK,
+                        "lz1": LZ1_STOCK,
+                        "lz2": LZ2_STOCK,
+                        "lz3": LZ3_STOCK,
+                        "vab": LAUNCHPAD_STOCK,
+                    }
+                )
+                site = site_map[args.target]
+                target_lat, target_lon = site.lat, site.lon
+                target_label = args.target
+            km.register_target("vtvl", lon=target_lon, lat=target_lat)
             km.start()
 
             s0 = _wait_for_snapshot(b)
@@ -356,6 +418,7 @@ def main(argv: list[str] | None = None) -> int:
             up_ref = _horizontal_up_ref(s0)
             initial_parts = len(b.raw.parts.all)
             initial_mass = float(s0.mass)
+            init_range = math.hypot(float(s0.position.x), float(s0.position.y))
 
             b.controls.apply(
                 throttle=0.0,
@@ -371,7 +434,9 @@ def main(argv: list[str] | None = None) -> int:
             vessel_length = _sample_vessel_length(b, float(s0.surface_altitude))
             powered_torque = _sample_powered_pitch_torque(b)
             print(
-                f"Connected to {args.vessel!r} at lat={pad_lat:.6f}, lon={pad_lon:.6f}, "
+                f"Connected to {args.vessel!r} at lat={pad_lat:.6f}, lon={pad_lon:.6f} -> "
+                f"target={target_label} ({target_lat:.6f}, {target_lon:.6f}), "
+                f"range={init_range:.1f} m, "
                 f"mass={initial_mass:.1f} kg, len={vessel_length}, "
                 f"est_torque={powered_torque}, "
                 f"up_ref={tuple(round(c, 3) for c in up_ref)}"
@@ -470,7 +535,7 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 time.sleep(0.01)
 
-            pad_z = float(mission.pad_position[2])
+            pad_z = float(mission.landing_target.position[2])
             pacer = FramePacer(hz=args.hz)
             t0_wall = time.monotonic()
             last_log_wall = -1.0

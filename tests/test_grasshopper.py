@@ -175,8 +175,11 @@ def _make_state(
     mass: float,
     nose: np.ndarray,
     throttle: float,
+    *,
+    surface_altitude: float | None = None,
 ) -> FlightState:
-    landed = bool(pos[2] <= veh.pad_z + 0.05 and abs(vel[2]) < 1.0)
+    surf_alt = float(pos[2]) if surface_altitude is None else float(surface_altitude)
+    landed = bool(surf_alt <= veh.pad_z + 0.05 and abs(vel[2]) < 1.0)
     rw = veh.rw_torque
     eng = veh.eng_torque
     return FlightState(
@@ -188,7 +191,7 @@ def _make_state(
         rotation=Quaternion(0.0, 0.0, 0.0, 1.0),
         angular_velocity=Vector3(0.0, 0.0, 0.0),
         altitude=float(pos[2]),
-        surface_altitude=float(pos[2]),
+        surface_altitude=surf_alt,
         mass=mass,
         dry_mass=veh.dry_mass,
         thrust=throttle * veh.avail_thrust,
@@ -225,6 +228,7 @@ def _run_closed_loop(
     hover_duration: float = 3.0,
     max_sim_s: float = 140.0,
     tau_att: float | None = None,
+    initial_pos: tuple[float, float, float] | None = None,
 ) -> dict[str, float | int | str | bool]:
     cfg = GrasshopperConfig(
         mode=mode,
@@ -241,7 +245,13 @@ def _run_closed_loop(
     )
     mission = GrasshopperMission(veh.body, veh.drag, config=cfg)
 
-    pos = np.array([0.0, 0.0, veh.pad_z], dtype=float)
+    launch_xyz = (
+        np.array(initial_pos, dtype=float)
+        if initial_pos is not None
+        else np.array([0.0, 0.0, veh.pad_z], dtype=float)
+    )
+    launch_ground_z = float(launch_xyz[2]) - veh.pad_z
+    pos = launch_xyz.copy()
     vel = np.zeros(3, dtype=float)
     mass = veh.mass
     nose = np.array([0.0, 0.0, 1.0], dtype=float)
@@ -251,7 +261,14 @@ def _run_closed_loop(
     center = np.asarray(veh.body.body_center, dtype=float)
     omega = np.asarray(veh.body.omega, dtype=float)
 
-    mission.start(_make_state(veh, ut, pos, vel, mass, nose, throttle))
+    def _radar_alt(p: np.ndarray) -> float:
+        near_launch = math.hypot(p[0] - launch_xyz[0], p[1] - launch_xyz[1]) < 100.0
+        g_z = launch_ground_z if near_launch else 0.0
+        return max(float(p[2]) - g_z, 0.0)
+
+    mission.start(
+        _make_state(veh, ut, pos, vel, mass, nose, throttle, surface_altitude=_radar_alt(pos))
+    )
     assert mission.derived is not None
     att_lag = mission.derived.capabilities.tau_att if tau_att is None else tau_att
 
@@ -280,7 +297,9 @@ def _run_closed_loop(
         last_phase = mission.phase
 
         for tick in range(int(max_sim_s / dt)):
-            state = _make_state(veh, ut, pos, vel, mass, nose, throttle)
+            state = _make_state(
+                veh, ut, pos, vel, mass, nose, throttle, surface_altitude=_radar_alt(pos)
+            )
             cmd = mission.step(state, dt=dt)
 
             if cmd.phase != last_phase:
@@ -497,6 +516,25 @@ def test_coast_relight_5km_closed_loop_simulation() -> None:
     _assert_clean_landing(res, expected_restarts=1, alt_target=5000.0, alt_tol=150.0)
 
 
+def test_point_to_point_lz3_10km_coast_relight() -> None:
+    """10 km point-to-point Launchpad -> LZ3 hop with elevation delta lands cleanly."""
+    res = _run_closed_loop(
+        VTVL_GRIDFIN,
+        mode=HopMode.COAST_RELIGHT,
+        altitude=10000.0,
+        divert_xy=(0.0, 0.0),
+        max_sim_s=260.0,
+        initial_pos=(1027.0, -765.0, 11.72),
+    )
+    _assert_clean_landing(
+        res,
+        expected_restarts=1,
+        alt_target=10000.0,
+        alt_tol=200.0,
+        max_td_vz=1.5,
+    )
+
+
 def test_coast_holds_retrograde_and_triggers_attitude_divergence_relight() -> None:
     """High-altitude descending coast holds retrograde and relights on divergence."""
     from recovery.guidance.gfold import GfoldSolution
@@ -584,6 +622,14 @@ def test_coast_holds_retrograde_and_triggers_attitude_divergence_relight() -> No
 
         mission._phase = HopPhase.COAST  # noqa: SLF001
 
+        # Across apogee with nonzero horizontal velocity, aero nose stays upright.
+        from recovery.guidance.grasshopper import _coast_aero_nose
+
+        apogee_nose = _coast_aero_nose(
+            np.array([14.0, 0.0, 0.5], dtype=float), max_tilt_deg=13.4
+        )
+        assert apogee_nose == (0.0, 0.0, 1.0)
+
         # High-speed upward coast far from apogee keeps aero brakes stowed.
         vel_up = np.array([0.0, 0.0, 120.0], dtype=float)
         pos_up = np.array([0.0, 0.0, VTVL_GRIDFIN.pad_z + 3500.0], dtype=float)
@@ -609,7 +655,7 @@ def test_coast_holds_retrograde_and_triggers_attitude_divergence_relight() -> No
 
         # Large attitude divergence near cmd_max_tilt_deg must trigger Gate 5 relight.
         assert mission.derived is not None
-        bad_tilt = math.radians(mission.derived.cmd_max_tilt_deg * 0.94)
+        bad_tilt = math.radians(mission.derived.cmd_max_tilt_deg + 0.5)
         bad_nose = np.array([math.sin(bad_tilt), 0.0, math.cos(bad_tilt)], dtype=float)
         bad_state = _make_state(VTVL_GRIDFIN, 10.5, pos, vel, 22000.0, bad_nose, 0.0)
         cmd_div = mission.step(bad_state, dt=0.02)
@@ -617,5 +663,110 @@ def test_coast_holds_retrograde_and_triggers_attitude_divergence_relight() -> No
         assert cmd_div.engine_lit
         assert cmd_div.brakes is True
         assert cmd_div.restarts_used == 1
+    finally:
+        mission.close()
+
+
+def test_powered_descent_braking_floor_and_terminal_upward_abort() -> None:
+    """Braking floor overrides low-throttle plans; upward escape aborts terminal."""
+    from recovery.guidance.gfold import GfoldSolution
+    from recovery.guidance.plan import Plan
+
+    cfg = GrasshopperConfig(
+        mode=HopMode.COAST_RELIGHT,
+        hop_altitude=10000.0,
+        divert_xy=(0.0, 0.0),
+        propulsion=PropulsionConstraints(min_throttle=0.40, max_throttle=0.95, max_restarts=1),
+        envelope=FlightEnvelope(max_tilt_deg=15.0, plan_tilt_margin_deg=2.5),
+        vessel_length=VTVL_GRIDFIN.vessel_length,
+    )
+    mission = GrasshopperMission(VTVL_GRIDFIN.body, VTVL_GRIDFIN.drag, config=cfg)
+
+    class _StubPlanner:
+        def __init__(self, sol: GfoldSolution) -> None:
+            self._sol = sol
+            self.last_error: str | None = None
+
+        def reset(self) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def refresh(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def latest_plan(self) -> Plan | None:
+            return self._sol.plan
+
+        def latest_solution(self) -> GfoldSolution | None:
+            return self._sol
+
+    low_thrust = 0.50 * VTVL_GRIDFIN.avail_thrust
+    plan = Plan(
+        t0_ut=100.0,
+        times=np.array([0.0, 20.0], dtype=float),
+        positions=np.array([[0.0, 0.0, 1500.0], [0.0, 0.0, 20.0]], dtype=float),
+        velocities=np.array([[0.0, 0.0, -170.0], [0.0, 0.0, -5.0]], dtype=float),
+        thrusts=np.array([[0.0, 0.0, low_thrust], [0.0, 0.0, low_thrust]], dtype=float),
+        masses=np.array([20500.0, 18500.0], dtype=float),
+    )
+    stub = _StubPlanner(
+        GfoldSolution(
+            plan=plan,
+            tf=20.0,
+            fuel_used=2000.0,
+            lossless_gap=0.0,
+            solve_time_ms=5.0,
+            solver_name="STUB",
+            slack_violation=0.0,
+        )
+    )
+    mission._descent = stub  # type: ignore[assignment]
+    mission._injected_descent = stub  # type: ignore[assignment]
+    pad_state = _make_state(
+        VTVL_GRIDFIN,
+        0.0,
+        np.array([0.0, 0.0, VTVL_GRIDFIN.pad_z]),
+        np.zeros(3),
+        VTVL_GRIDFIN.mass,
+        np.array([0.0, 0.0, 1.0]),
+        0.0,
+    )
+    try:
+        mission.start(pad_state)
+        mission._phase = HopPhase.POWERED_DESCENT  # noqa: SLF001
+        mission._active_plan = plan  # noqa: SLF001
+
+        fast_state = _make_state(
+            VTVL_GRIDFIN,
+            100.0,
+            np.array([0.0, 0.0, VTVL_GRIDFIN.pad_z + 1500.0]),
+            np.array([0.0, 0.0, -170.0]),
+            20500.0,
+            np.array([0.0, 0.0, 1.0]),
+            0.50,
+        )
+        cmd_brake = mission.step(fast_state, dt=0.5)
+        assert cmd_brake.phase == HopPhase.POWERED_DESCENT
+        assert cmd_brake.throttle > 0.85
+
+        mission._phase = HopPhase.TERMINAL_TOUCHDOWN  # noqa: SLF001
+        bounce_state = _make_state(
+            VTVL_GRIDFIN,
+            101.0,
+            np.array([0.0, 0.0, VTVL_GRIDFIN.pad_z + 0.5]),
+            np.array([0.0, 0.0, 3.5]),
+            18000.0,
+            np.array([0.0, 0.0, 1.0]),
+            0.40,
+        )
+        cmd_abort = mission.step(bounce_state, dt=0.02)
+        assert cmd_abort.phase == HopPhase.ABORT
+        assert not cmd_abort.engine_lit
+        assert cmd_abort.throttle == 0.0
     finally:
         mission.close()
