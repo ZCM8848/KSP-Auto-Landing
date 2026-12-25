@@ -153,28 +153,126 @@ def _horizontal_up_ref(state: FlightState) -> tuple[float, float, float]:
     return (float(unit[0]), float(unit[1]), 0.0)
 
 
-def _arm_engines_safely(booster: Any, *, timeout: float = 3.0) -> FlightState:
-    """Activate existing engines at zero throttle without blind staging."""
+def _arm_engines_safely(booster: Any, *, timeout: float = 5.0) -> FlightState:
+    """Activate all fuelled engines at zero throttle and wait for thrust to settle."""
     booster.controls.apply(throttle=0.0)
-    engines = booster.raw.parts.engines
+    engines = list(booster.raw.parts.engines)
     if not engines:
         raise RuntimeError("vessel has no engine parts")
-    for eng in engines:
+    fuelled = [e for e in engines if bool(getattr(e, "has_fuel", True))]
+    if not fuelled:
+        fuelled = engines
+    for eng in fuelled:
         if not eng.active:
             eng.active = True
     deadline = time.monotonic() + timeout
+    prev_thrust = -1.0
+    stable_since: float | None = None
     while time.monotonic() < deadline:
+        now = time.monotonic()
+        all_active = all(bool(e.active) for e in fuelled)
+        expected = sum(
+            float(e.available_thrust if e.available_thrust > 0.0 else e.max_thrust)
+            for e in fuelled
+        )
         snap = booster.snapshot()
         if (
-            snap is not None
-            and (snap.available_thrust > 0.0 or snap.max_thrust > 0.0)
+            all_active
+            and expected > 0.0
+            and snap is not None
             and snap.specific_impulse > 0.0
+            and snap.available_thrust >= 0.98 * expected
         ):
-            return snap  # type: ignore[no-any-return]
+            cur_thrust = float(snap.available_thrust)
+            if (
+                prev_thrust > 0.0
+                and abs(cur_thrust - prev_thrust) <= 0.01 * max(cur_thrust, 1.0)
+            ):
+                if stable_since is None:
+                    stable_since = now
+                if now - stable_since >= 0.10:
+                    return snap  # type: ignore[no-any-return]
+            else:
+                stable_since = None
+            prev_thrust = cur_thrust
+        else:
+            stable_since = None
+            prev_thrust = -1.0
         time.sleep(0.02)
     raise RuntimeError(
-        "engine armed, but available_thrust/specific_impulse stayed zero"
+        "engine arming timed out waiting for all fuelled engines to settle"
     )
+
+
+def _probe_center_engine_ag(
+    booster: Any, ag: int, full_thrust: float
+) -> tuple[float | None, bool | None]:
+    """Probe an action group on the pad (throttle=0) to detect center-engine ratio."""
+    engines = list(booster.raw.parts.engines)
+    fuelled = [e for e in engines if bool(getattr(e, "has_fuel", True))] or engines
+    n_total = len(fuelled)
+    if n_total < 2 or full_thrust <= 0.0:
+        return None, None
+
+    ag_init = bool(booster.controls.get_action_group(ag))
+    ag_center_state = not ag_init
+    frac: float | None = None
+    try:
+        booster.controls.set_action_group(ag, ag_center_state)
+        deadline = time.monotonic() + 0.5
+        prev_thr = -1.0
+        stable_since: float | None = None
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            active = [e for e in fuelled if bool(e.active)]
+            if 0 < len(active) < n_total:
+                t_center = sum(
+                    float(e.available_thrust if e.available_thrust > 0.0 else e.max_thrust)
+                    for e in active
+                )
+                if t_center <= 0.0:
+                    snap = booster.snapshot()
+                    if snap is not None:
+                        t_center = float(snap.available_thrust)
+                if (
+                    t_center > 0.0
+                    and prev_thr > 0.0
+                    and abs(t_center - prev_thr) <= 0.01 * t_center
+                ):
+                    if stable_since is None:
+                        stable_since = now
+                    if now - stable_since >= 0.10:
+                        cand = t_center / full_thrust
+                        if 0.05 < cand < 0.95:
+                            frac = cand
+                        break
+                else:
+                    stable_since = None
+                prev_thr = t_center
+            else:
+                stable_since = None
+                prev_thr = -1.0
+            time.sleep(0.02)
+    finally:
+        booster.controls.set_action_group(ag, ag_init)
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            if all(bool(e.active) for e in fuelled):
+                break
+            time.sleep(0.02)
+        if not all(bool(e.active) for e in fuelled):
+            for eng in fuelled:
+                if not eng.active:
+                    eng.active = True
+        _arm_engines_safely(booster)
+
+    if frac is None:
+        print(
+            f"Warning: AG{ag} probe did not isolate a subset of engines "
+            f"(total={n_total}); ignoring --center-engine-ag"
+        )
+        return None, None
+    return frac, ag_center_state
 
 
 def _sample_vessel_length(booster: Any, surface_altitude: float) -> float | None:
@@ -258,6 +356,12 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Optional safety timeout (s); auto-derived from hop kinematics if omitted",
+    )
+    parser.add_argument(
+        "--center-engine-ag",
+        type=int,
+        default=None,
+        help="Optional action group toggling outer engines to leave center engine only (e.g. 1)",
     )
     parser.add_argument(
         "--no-debug", action="store_true", help="Disable in-game debug trajectory drawing"
@@ -366,6 +470,7 @@ def main(argv: list[str] | None = None) -> int:
                 "engine_lit",
                 "legs",
                 "brakes",
+                "center_engine_only",
                 "plan_tgo",
                 "tilt_clamped",
                 "thr_clamped",
@@ -432,21 +537,43 @@ def main(argv: list[str] | None = None) -> int:
             )
 
             vessel_length = _sample_vessel_length(b, float(s0.surface_altitude))
-            powered_torque = _sample_powered_pitch_torque(b)
             print(
                 f"Connected to {args.vessel!r} at lat={pad_lat:.6f}, lon={pad_lon:.6f} -> "
                 f"target={target_label} ({target_lat:.6f}, {target_lon:.6f}), "
                 f"range={init_range:.1f} m, "
                 f"mass={initial_mass:.1f} kg, len={vessel_length}, "
-                f"est_torque={powered_torque}, "
                 f"up_ref={tuple(round(c, 3) for c in up_ref)}"
             )
             s_armed = _arm_engines_safely(b)
+            powered_torque = _sample_powered_pitch_torque(b)
             print(
                 f"Engine armed safely: avail_thrust={s_armed.available_thrust:.0f} N, "
                 f"Isp={s_armed.specific_impulse:.1f} s, "
-                f"TWR_sl={s_armed.available_thrust / (s_armed.mass * 9.80665):.3f}"
+                f"TWR_sl={s_armed.available_thrust / (s_armed.mass * 9.80665):.3f}, "
+                f"est_torque={powered_torque}"
             )
+            center_frac: float | None = None
+            ag_center_state: bool | None = None
+            if args.center_engine_ag is not None:
+                center_frac, ag_center_state = _probe_center_engine_ag(
+                    b, int(args.center_engine_ag), float(s_armed.available_thrust)
+                )
+                if center_frac is not None:
+                    print(
+                        f"AG{args.center_engine_ag} probe: center_thrust_fraction="
+                        f"{center_frac:.4f} (active_state={ag_center_state})"
+                    )
+                s_armed = _wait_for_snapshot(b)
+                b.controls.apply(
+                    throttle=0.0,
+                    target_direction=(0.0, 0.0, 1.0),
+                    up=up_ref,
+                    roll_angle=0.0,
+                    reference_frame=frame,
+                    rcs=True,
+                    legs=True,
+                    brakes=False,
+                )
 
             body_ref = b.body_spec
             g_ref = max(body_ref.surface_gravity, 0.1)
@@ -473,6 +600,8 @@ def main(argv: list[str] | None = None) -> int:
                 beta_ref_speed=beta_ref_speed,
             )
             b.controls.target_smoothing_time = caps_init.autopilot_smoothing_s
+            if hasattr(b.controls.auto_pilot, "pitch_yaw_attenuation_angle"):
+                b.controls.pitch_yaw_attenuation_angle = caps_init.autopilot_attenuation_deg
             cfg = GrasshopperConfig(
                 mode=base_cfg.mode,
                 hop_altitude=base_cfg.hop_altitude,
@@ -483,6 +612,7 @@ def main(argv: list[str] | None = None) -> int:
                 vessel_length=vessel_length,
                 autopilot_smoothing_s=caps_init.autopilot_smoothing_s,
                 powered_pitch_torque_nm=powered_torque,
+                center_thrust_fraction=center_frac,
             )
             max_flight_s = (
                 float(args.max_flight_s)
@@ -519,8 +649,11 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"Adaptive params: TWR=[{dcaps.twr_min:.2f}, {dcaps.twr_max:.2f}] "
                 f"can_hover={dcaps.can_hover} alpha_pow={dcaps.alpha_att_powered:.2f} "
-                f"alpha_cst={dcaps.alpha_att_coast:.2f} rad/s^2 "
-                f"t_smooth={dcaps.autopilot_smoothing_s:.3f}s tau_att={dcaps.tau_att:.3f}s "
+                f"alpha_cst={dcaps.alpha_att_coast:.4f} rad/s^2 "
+                f"slew_lim={dcaps.cmd_max_angular_rate_deg_s:.1f}deg/s "
+                f"t_smooth={dcaps.autopilot_smoothing_s:.3f}s "
+                f"atten={dcaps.autopilot_attenuation_deg:.2f}deg "
+                f"tau_att={dcaps.tau_att:.3f}s "
                 f"tilt_cmd/plan={derived.cmd_max_tilt_deg:.1f}/{derived.plan_max_tilt_deg:.1f}deg "
                 f"pad_clear={derived.pad_clear_height:.1f}m@{derived.pad_clear_throttle:.2f} "
                 f"gate={derived.h_gate:.1f}m/{derived.v_gate:.2f}m/s "
@@ -543,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
             last_trail_wall = -1.0
             last_phase: HopPhase | None = None
             last_brakes: bool | None = False
+            last_center_only = False
 
             stats: dict[str, Any] = {
                 "initial_parts": initial_parts,
@@ -578,7 +712,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             try:
                 while True:
-                    dt = pacer.tick()
+                    pacer.tick()
                     now_wall = time.monotonic()
                     t_elapsed = now_wall - t0_wall
                     if t_elapsed > max_flight_s:
@@ -593,7 +727,30 @@ def main(argv: list[str] | None = None) -> int:
                     if s is None:
                         continue
 
-                    cmd = mission.step(s, dt=dt)
+                    cmd = mission.step(s)
+                    if (
+                        cmd.center_engine_only != last_center_only
+                        and args.center_engine_ag is not None
+                        and ag_center_state is not None
+                    ):
+                        target_ag_state = (
+                            ag_center_state
+                            if cmd.center_engine_only
+                            else (not ag_center_state)
+                        )
+                        b.controls.set_action_group(
+                            int(args.center_engine_ag), target_ag_state
+                        )
+                        eng_label = (
+                            f"CENTER ENGINE ONLY (AG{args.center_engine_ag})"
+                            if cmd.center_engine_only
+                            else "ALL ENGINES"
+                        )
+                        print(
+                            f"[{t_elapsed:5.1f}s] Engine mode -> {eng_label}",
+                            flush=True,
+                        )
+                        last_center_only = cmd.center_engine_only
                     b.controls.apply(
                         throttle=cmd.throttle,
                         target_direction=cmd.nose,
@@ -688,6 +845,7 @@ def main(argv: list[str] | None = None) -> int:
                                 int(cmd.engine_lit),
                                 -1 if cmd.legs is None else int(cmd.legs),
                                 -1 if cmd.brakes is None else int(cmd.brakes),
+                                int(cmd.center_engine_only),
                                 f"{plan_tgo:.2f}" if math.isfinite(plan_tgo) else "",
                                 int(cmd.guarded.tilt_clamped),
                                 int(cmd.guarded.throttle_clamped),

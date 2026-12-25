@@ -224,3 +224,76 @@ def test_gfold_planner_cold_refresh_skips_warm_start() -> None:
         assert planner.last_error is None
     finally:
         planner.stop()
+
+
+def test_gfold_slew_rate_constraint_bounds_thrust_rotation() -> None:
+    """Enabling enforce_slew_rate reduces peak planned thrust-axis angular rate."""
+    base_env = FlightEnvelope(
+        max_tilt_deg=15.0,
+        plan_tilt_margin_deg=2.5,
+        max_angular_rate_deg_s=3.5,
+    )
+    cfg_free = GfoldConfig(
+        n_steps=25,
+        propulsion=PropulsionConstraints(min_throttle=0.40, max_throttle=0.95),
+        envelope=base_env,
+        enforce_glide_slope=True,
+        terminal_upright_nodes=4,
+        enforce_slew_rate=False,
+    )
+    cfg_slew = GfoldConfig(
+        n_steps=25,
+        propulsion=PropulsionConstraints(min_throttle=0.40, max_throttle=0.95),
+        envelope=base_env,
+        enforce_glide_slope=True,
+        terminal_upright_nodes=4,
+        enforce_slew_rate=True,
+        slew_slack_weight=1.0,
+    )
+    state = _state((112.0, -79.0, 586.0), (-16.5, 11.8, -99.0), mass=63500.0)
+    state = FlightState(
+        **{
+            **state.__dict__,
+            "available_thrust": 2_024_572.5,
+            "max_thrust": 2_024_572.5,
+            "max_vacuum_thrust": 2_146_000.0,
+            "specific_impulse": 334.0,
+            "max_acceleration": 2_024_572.5 / 63500.0,
+            "dry_mass": 20133.1,
+        }
+    )
+    target = TerminalTarget((0.0, 0.0, 29.9), (0.0, 0.0, -6.6))
+
+    def _max_rate(plan_thrusts: np.ndarray, times: np.ndarray) -> float:
+        norms = np.linalg.norm(plan_thrusts, axis=1, keepdims=True)
+        hats = plan_thrusts / np.maximum(norms, 1e-6)
+        dots = np.clip(np.sum(hats[:-1] * hats[1:], axis=1), -1.0, 1.0)
+        ang_deg = np.degrees(np.arccos(dots))
+        return float(np.max(ang_deg / np.diff(times)))
+
+    sol_free = GfoldSolver(BODY, DRAG, config=cfg_free).solve(state, target=target)
+    sol_slew = GfoldSolver(BODY, DRAG, config=cfg_slew).solve(state, target=target)
+    rate_free = _max_rate(sol_free.plan.thrusts, sol_free.plan.times)
+    rate_slew = _max_rate(sol_slew.plan.thrusts, sol_slew.plan.times)
+    assert sol_slew.lossless_gap < 1e-3
+    assert rate_slew < rate_free
+
+    cfg_hold = GfoldConfig(
+        n_steps=25,
+        propulsion=PropulsionConstraints(min_throttle=0.40, max_throttle=0.95),
+        envelope=base_env,
+        enforce_glide_slope=True,
+        terminal_upright_nodes=4,
+        enforce_slew_rate=True,
+        slew_slack_weight=1.0,
+        terminal_hold_s=0.85,
+    )
+    sol_hold = GfoldSolver(BODY, DRAG, config=cfg_hold).solve(state, target=target)
+    assert sol_hold.lossless_gap < 1e-3
+    t_arr = sol_hold.plan.times
+    t_hold_mask = (t_arr[-1] - t_arr) <= 0.85 + 1e-9
+    norms = np.linalg.norm(sol_hold.plan.thrusts, axis=1)
+    tilts_deg = np.degrees(
+        np.arccos(np.clip(sol_hold.plan.thrusts[:, 2] / np.maximum(norms, 1e-6), -1.0, 1.0))
+    )
+    assert float(np.max(tilts_deg[t_hold_mask])) <= base_env.terminal_max_tilt_deg + 0.2

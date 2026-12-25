@@ -369,6 +369,18 @@ class VesselControls:
     def target_smoothing_time(self, value: float) -> None:
         self._auto_pilot.target_smoothing_time = value
 
+    @property
+    def pitch_yaw_attenuation_angle(self) -> float:
+        """High angle (deg) of the kRPC AutoPilot pitch/yaw pointing ramp.
+
+        Target angular velocity ramps linearly to zero at half this angle.
+        """
+        return float(self._auto_pilot.pitch_yaw_attenuation_angle)
+
+    @pitch_yaw_attenuation_angle.setter
+    def pitch_yaw_attenuation_angle(self, value: float) -> None:
+        self._auto_pilot.pitch_yaw_attenuation_angle = float(value)
+
     # -- staging / action groups -------------------------------------------
 
     def activate_next_stage(self) -> list[Any]:

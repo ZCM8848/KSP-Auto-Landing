@@ -26,7 +26,7 @@ from enum import StrEnum
 import numpy as np
 
 from ..specs import BodySpec, DragSpec
-from ..types import FlightState, Vector3
+from ..types import FlightState, TorquePair, Vector3
 from .constraints import (
     CommandGuard,
     FlightEnvelope,
@@ -156,6 +156,9 @@ class GrasshopperConfig:
     terminal_handoff_alt: float | None = None
     """Optional explicit terminal alignment gate altitude override (m)."""
 
+    center_thrust_fraction: float | None = None
+    """Optional fraction of full thrust retained in center-engine-only mode (0..1)."""
+
     def __post_init__(self) -> None:
         if self.hop_altitude <= 20.0:
             raise ValueError(f"hop_altitude must be > 20 m, got {self.hop_altitude}")
@@ -195,6 +198,13 @@ class GrasshopperConfig:
             )
         if self.vessel_length is not None and self.vessel_length <= 0.0:
             raise ValueError(f"vessel_length must be positive, got {self.vessel_length}")
+        if self.center_thrust_fraction is not None and not (
+            0.0 < float(self.center_thrust_fraction) < 1.0
+        ):
+            raise ValueError(
+                "center_thrust_fraction must be in (0, 1), got "
+                f"{self.center_thrust_fraction}"
+            )
 
 
 @dataclass(frozen=True)
@@ -250,6 +260,7 @@ class MissionCommand:
     restarts_used: int = 0
     solver_error: str | None = None
     brakes: bool | None = None
+    center_engine_only: bool = False
 
 
 def _available_thrust(state: FlightState) -> float:
@@ -394,6 +405,30 @@ def _coast_aero_nose(vel: np.ndarray, *, max_tilt_deg: float) -> Vec3:
     return (float(clamped[0]), float(clamped[1]), float(clamped[2]))
 
 
+def _clamp_angle_to_ref(direction: Vec3, ref: Vec3, max_angle_deg: float) -> Vec3:
+    """Clamp *direction* within a cone of half-angle *max_angle_deg* around *ref*."""
+    d = np.asarray(direction, dtype=float)
+    r = np.asarray(ref, dtype=float)
+    d_n = float(np.linalg.norm(d))
+    r_n = float(np.linalg.norm(r))
+    if d_n <= 1e-9 or r_n <= 1e-9 or max_angle_deg >= 180.0:
+        return direction
+    d = d / d_n
+    r = r / r_n
+    max_rad = math.radians(max(float(max_angle_deg), 0.0))
+    cos_a = float(np.clip(np.dot(d, r), -1.0, 1.0))
+    cos_lim = math.cos(max_rad)
+    if cos_a >= cos_lim:
+        return (float(d[0]), float(d[1]), float(d[2]))
+    perp = d - cos_a * r
+    perp_n = float(np.linalg.norm(perp))
+    if perp_n <= 1e-9:
+        return (float(r[0]), float(r[1]), float(r[2]))
+    out = cos_lim * r + math.sin(max_rad) * (perp / perp_n)
+    out = out / max(float(np.linalg.norm(out)), 1e-12)
+    return (float(out[0]), float(out[1]), float(out[2]))
+
+
 def _predict_hoverslam_ignition(
     body: BodySpec,
     drag: DragSpec | None,
@@ -436,14 +471,22 @@ def _predict_hoverslam_ignition(
 
 
 def _compute_gate_params(
-    caps: VehicleCapabilities, cfg: GrasshopperConfig
+    caps: VehicleCapabilities,
+    cfg: GrasshopperConfig,
+    *,
+    center_engine_only: bool = False,
+    h_ref_for_mass: float | None = None,
 ) -> tuple[float, float, float, float, float]:
     """Derive ``(a_term, h_flare, v_gate, h_gate, t_term_est)`` from live physics."""
     v_td = float(cfg.envelope.touchdown_speed)
     if caps.can_hover:
-        a_term = max(
-            min(0.30 * caps.a_brake_plan, 0.25 * caps.gravity),
-            0.12 * caps.gravity,
+        a_term_cap = max(0.60 * caps.a_brake_max, 0.02 * caps.gravity)
+        a_term = min(
+            max(
+                min(0.30 * caps.a_brake_plan, 0.25 * caps.gravity),
+                min(0.12 * caps.gravity, a_term_cap),
+            ),
+            a_term_cap,
         )
         t_flare = max(2.0 * caps.tau_att, 2.5 * caps.tau_thr, 2.5)
         h_flare = v_td * t_flare
@@ -457,6 +500,47 @@ def _compute_gate_params(
         t_decel = max(2.5 * caps.tau_att, 1.5)
         v_gate = v_td + a_term * t_decel
         h_gate = (v_gate * v_gate - v_td * v_td) / (2.0 * a_term)
+
+        # If a multi-engine stage can safely transition to center-engine-only hover
+        # near touchdown, size the terminal handoff gate for that 3->1 switchdown.
+        f_c = cfg.center_thrust_fraction
+        if f_c is not None and not center_engine_only:
+            h_ref = (
+                float(cfg.hop_altitude)
+                if h_ref_for_mass is None
+                else max(float(h_ref_for_mass), 0.0)
+            )
+            dv_est = math.sqrt(2.0 * caps.gravity * h_ref)
+            m_land_est = max(
+                caps.mass * math.exp(-dv_est / max(caps.exhaust_velocity, 500.0)),
+                caps.dry_mass,
+            )
+            t_center = caps.available_thrust * float(f_c)
+            a_min_c = cfg.propulsion.min_throttle * t_center / m_land_est
+            a_max_c = (
+                cfg.propulsion.max_throttle
+                * t_center
+                * math.cos(math.radians(cfg.envelope.terminal_max_tilt_deg))
+                / m_land_est
+            )
+            a_brake_c_term = a_max_c - caps.gravity
+            if a_min_c < 0.90 * caps.gravity and a_brake_c_term >= 0.05 * caps.gravity:
+                u_hover_c = caps.gravity * m_land_est / max(t_center, 1e-6)
+                tau_ramp = (
+                    max(u_hover_c - cfg.propulsion.min_throttle, 0.0)
+                    / cfg.propulsion.max_throttle_rate
+                )
+                dv_ramp = 0.5 * max(caps.gravity - a_min_c, 0.0) * tau_ramp
+                v_gate = max(2.0 * v_td, 1.6)
+                v_post = v_gate + dv_ramp
+                a_term_c = min(0.55 * a_brake_c_term, 0.25 * caps.gravity)
+                h_flare_c = v_td * max(2.0 * caps.tau_att, 2.5 * caps.tau_thr, 2.5)
+                dh_ramp = (v_gate + 0.5 * dv_ramp) * tau_ramp
+                h_gate = (
+                    h_flare_c
+                    + dh_ramp
+                    + max(v_post * v_post - v_td * v_td, 0.0) / (2.0 * max(a_term_c, 0.1))
+                )
 
     if cfg.terminal_handoff_alt is not None:
         h_gate = max(float(cfg.terminal_handoff_alt), h_flare + 1.0)
@@ -636,6 +720,9 @@ def _derive_mission_params(
     pad_z: float,
     launch_pos: np.ndarray | None = None,
     include_meco: bool = True,
+    center_engine_only: bool = False,
+    h_ref_for_mass: float | None = None,
+    powered_pitch_torque_nm: float | None = None,
 ) -> DerivedMissionParams:
     caps = VehicleCapabilities.from_state(
         body,
@@ -644,7 +731,11 @@ def _derive_mission_params(
         cfg.envelope,
         throttle_margin=cfg.throttle_margin,
         autopilot_smoothing_s=cfg.autopilot_smoothing_s,
-        powered_pitch_torque_nm=cfg.powered_pitch_torque_nm,
+        powered_pitch_torque_nm=(
+            cfg.powered_pitch_torque_nm
+            if powered_pitch_torque_nm is None
+            else powered_pitch_torque_nm
+        ),
     )
     vessel_length = (
         max(float(cfg.vessel_length), 1.0)
@@ -664,7 +755,12 @@ def _derive_mission_params(
         cfg.propulsion.max_throttle,
     )
 
-    a_term, h_flare, v_gate, h_gate, t_term_est = _compute_gate_params(caps, cfg)
+    a_term, h_flare, v_gate, h_gate, t_term_est = _compute_gate_params(
+        caps,
+        cfg,
+        center_engine_only=center_engine_only,
+        h_ref_for_mass=h_ref_for_mass,
+    )
     replan_min_tgo = max(3.0 * caps.tau_att, 2.0 * cfg.replan_period + 0.5)
 
     # Pole-placed outer-loop gains separated cleanly from actuator lag.
@@ -687,9 +783,18 @@ def _derive_mission_params(
     h_wn_xy = 0.80 * wn_xy
     h_wn_z = 0.85 * wn_z
     t_wn_xy = 0.75 * wn_xy
+    slew_term_budget = (
+        0.5
+        * caps.cmd_max_angular_rate_deg_s
+        * max(t_term_est - 2.0 * caps.tau_att, 0.0)
+    )
     term_entry_tilt = min(
         caps.cmd_max_tilt_deg,
-        max(2.5 * cfg.envelope.terminal_max_tilt_deg, cfg.envelope.terminal_max_tilt_deg + 2.0),
+        max(
+            2.5 * cfg.envelope.terminal_max_tilt_deg,
+            cfg.envelope.terminal_max_tilt_deg + 2.0,
+        ),
+        cfg.envelope.terminal_max_tilt_deg + slew_term_budget,
     )
 
     meco_target: TerminalTarget | None = None
@@ -784,16 +889,27 @@ class HoverController:
         self._kd_z = float(kd_z)
         self._max_tilt_deg = float(max_tilt_deg)
 
-    def compute(self, state: FlightState, target: np.ndarray) -> tuple[float, np.ndarray]:
+    def compute(
+        self,
+        state: FlightState,
+        target: np.ndarray,
+        *,
+        available_thrust: float | None = None,
+    ) -> tuple[float, np.ndarray]:
         pos = np.asarray(state.position, dtype=float)
         vel = np.asarray(state.velocity, dtype=float)
         err = np.asarray(target, dtype=float) - pos
         a_xy = self._kp_xy * err[:2] - self._kd_xy * vel[:2]
         a_z = self._g + self._kp_z * float(err[2]) - self._kd_z * float(vel[2])
+        avail = (
+            _available_thrust(state)
+            if available_thrust is None
+            else float(available_thrust)
+        )
         throttle, nose, _, _ = allocate_accel(
             np.array([a_xy[0], a_xy[1], a_z], dtype=float),
             mass=float(state.mass),
-            available_thrust=_available_thrust(state),
+            available_thrust=avail,
             min_throttle=self._prop.min_throttle,
             max_throttle=self._prop.max_throttle,
             max_tilt_deg=self._max_tilt_deg,
@@ -855,16 +971,31 @@ class TerminalTouchdownController:
         self._entry_tilt_deg = min(float(entry_tilt_deg), self._env.max_tilt_deg)
 
     def tilt_limit_deg(self, h_agl: float) -> float:
-        """Linearly taper tilt limit from ``entry_tilt_deg`` to ``terminal_max_tilt_deg``."""
+        """Taper tilt ceiling from ``entry_tilt_deg`` to ``terminal_max_tilt_deg``,
+        then smoothly to ``0.0`` across the final hover flare for upright touchdown.
+        """
         low_h = max(self._flare_alt, 0.25 * self._handoff_alt)
         high_h = max(self._handoff_alt, low_h + 1.0)
-        frac = min(max((float(h_agl) - low_h) / (high_h - low_h), 0.0), 1.0)
-        return self._env.terminal_max_tilt_deg + frac * (
-            self._entry_tilt_deg - self._env.terminal_max_tilt_deg
-        )
+        h = float(h_agl)
+        if h >= low_h:
+            frac = min(max((h - low_h) / (high_h - low_h), 0.0), 1.0)
+            return self._env.terminal_max_tilt_deg + frac * (
+                self._entry_tilt_deg - self._env.terminal_max_tilt_deg
+            )
+        if self._flare_alt <= 0.0:
+            return self._env.terminal_max_tilt_deg
+        standup_lo = 0.25 * self._flare_alt
+        standup_hi = max(self._flare_alt, standup_lo + 0.5)
+        frac_up = min(max((h - standup_lo) / (standup_hi - standup_lo), 0.0), 1.0)
+        return self._env.terminal_max_tilt_deg * frac_up
 
     def compute(
-        self, state: FlightState, *, pad_position: np.ndarray, h_agl: float
+        self,
+        state: FlightState,
+        *,
+        pad_position: np.ndarray,
+        h_agl: float,
+        available_thrust: float | None = None,
     ) -> tuple[float, np.ndarray, float]:
         pos = np.asarray(state.position, dtype=float)
         vel = np.asarray(state.velocity, dtype=float)
@@ -876,20 +1007,24 @@ class TerminalTouchdownController:
         v_target = -min(self._max_vz, v_prof)
         v_dn = max(-float(vel[2]), 0.0)
         if h_eff > 0.0 and v_prof < self._max_vz:
-            a_req = max(v_dn * v_dn - self._env.touchdown_speed**2, 0.0) / max(
+            a_ff = max(v_dn * v_dn - self._env.touchdown_speed**2, 0.0) / max(
                 2.0 * h_eff, 0.5
             )
-            a_ff = max(self._decel, a_req)
         else:
             a_ff = 0.0
         a_z = self._g + a_ff + self._kz * (v_target - float(vel[2]))
         r_xy = pos[:2] - pad_position[:2]
         a_xy = -self._kp_xy * r_xy - self._kd_xy * vel[:2]
         limit_deg = self.tilt_limit_deg(h_agl)
+        avail = (
+            _available_thrust(state)
+            if available_thrust is None
+            else float(available_thrust)
+        )
         throttle, nose, _, _ = allocate_accel(
             np.array([a_xy[0], a_xy[1], a_z], dtype=float),
             mass=float(state.mass),
-            available_thrust=_available_thrust(state),
+            available_thrust=avail,
             min_throttle=self._prop.min_throttle,
             max_throttle=self._prop.max_throttle,
             max_tilt_deg=limit_deg,
@@ -950,6 +1085,12 @@ class GrasshopperMission:
         self._was_lit = False
         self._legs_cmd: bool | None = True
         self._brakes_cmd = False
+        self._center_engine_only = False
+        self._full_available_thrust = 0.0
+        self._last_hs_t_ig = float("inf")
+        self._prev_dob_ut: float | None = None
+        self._prev_dob_vel: np.ndarray | None = None
+        self._a_dist_hat: np.ndarray = np.zeros(3, dtype=float)
         self._started = False
 
     @property
@@ -984,20 +1125,175 @@ class GrasshopperMission:
     def restarts_used(self) -> int:
         return self._restarts_used
 
+    def _effective_available_thrust(self, state: FlightState) -> float:
+        raw = _available_thrust(state)
+        f_c = self._config.center_thrust_fraction
+        if not self._center_engine_only or f_c is None:
+            if raw > 0.0:
+                self._full_available_thrust = raw
+            return raw
+        base = self._full_available_thrust if self._full_available_thrust > 0.0 else raw
+        target_max = base * float(f_c) * 1.05
+        return min(raw, target_max) if raw > 0.0 else base * float(f_c)
+
+    def _effective_powered_torque(self) -> float | None:
+        tq = self._config.powered_pitch_torque_nm
+        if tq is None:
+            return None
+        f_c = self._config.center_thrust_fraction
+        if self._center_engine_only and f_c is not None:
+            return float(tq) * float(f_c)
+        return float(tq)
+
+    def _can_hover_terminal(self, state: FlightState) -> bool:
+        assert self._derived is not None
+        if self._derived.capabilities.can_hover:
+            return True
+        f_c = self._config.center_thrust_fraction
+        if not self._center_engine_only or f_c is None:
+            return False
+        g = self._derived.capabilities.gravity
+        m = max(float(state.mass), 1.0)
+        t_c = self._effective_available_thrust(state)
+        a_min_c = self._config.propulsion.min_throttle * t_c / m
+        a_brake_c_term = (
+            self._config.propulsion.max_throttle
+            * t_c
+            * math.cos(math.radians(self._config.envelope.terminal_max_tilt_deg))
+            / m
+            - g
+        )
+        return a_min_c < 0.95 * g and a_brake_c_term >= 0.04 * g
+
+    def _reset_dob(self) -> None:
+        self._prev_dob_ut = None
+        self._prev_dob_vel = None
+        self._a_dist_hat = np.zeros(3, dtype=float)
+
+    def _update_dob(
+        self, state: FlightState, pos: np.ndarray, vel: np.ndarray, now_ut: float
+    ) -> None:
+        assert self._derived is not None
+        if self._prev_dob_ut is None or self._prev_dob_vel is None:
+            self._prev_dob_ut = now_ut
+            self._prev_dob_vel = vel.copy()
+            return
+        ut_dt = now_ut - self._prev_dob_ut
+        if ut_dt < 0.015:
+            return
+        a_meas = (vel - self._prev_dob_vel) / ut_dt
+        self._prev_dob_ut = now_ut
+        self._prev_dob_vel = vel.copy()
+
+        mass = float(state.mass)
+        if float(state.thrust) <= 0.0 or mass <= 1.0:
+            return
+        center = np.asarray(self._body.body_center, dtype=float)
+        d = pos - center
+        dist = float(np.linalg.norm(d))
+        if dist <= 1.0:
+            return
+        g_vec = -float(self._body.mu) * d / (dist * dist * dist)
+        omega_p = np.asarray(self._body.omega, dtype=float)
+        a_rot = -2.0 * np.cross(omega_p, vel) - np.cross(omega_p, np.cross(omega_p, d))
+        a_drag = np.zeros(3, dtype=float)
+        if self._drag is not None and self._drag.cd_area is not None and self._drag.cd_area > 0.0:
+            rho = _density_at(self._drag, pos)
+            spd = float(np.linalg.norm(vel))
+            if rho > 0.0 and spd > 1e-6:
+                a_drag = -0.5 * rho * float(self._drag.cd_area) * spd * vel / mass
+        dir_arr = np.asarray(state.direction, dtype=float)
+        dir_n = float(np.linalg.norm(dir_arr))
+        nose_meas = dir_arr / dir_n if dir_n > 1e-6 else _UP
+        a_thr = (float(state.thrust) / mass) * nose_meas
+        a_res = a_meas - (g_vec + a_rot + a_drag + a_thr)
+        caps = self._derived.capabilities
+        if float(np.linalg.norm(a_res)) > 2.0 * caps.gravity:
+            return
+        tau_dob = max(2.0 * caps.tau_att, 0.5)
+        alpha_dob = ut_dt / (tau_dob + ut_dt)
+        self._a_dist_hat = (1.0 - alpha_dob) * self._a_dist_hat + alpha_dob * a_res
+
+    def _activate_center_engine(
+        self,
+        state: FlightState,
+        *,
+        h_agl: float,
+        replan_descent: bool,
+    ) -> None:
+        assert self._derived is not None
+        assert self._descent is not None
+        assert self._terminal is not None
+        self._center_engine_only = True
+        self._reset_dob()
+        self._refresh_gate_for_mass(state, h_agl=h_agl)
+        caps = self._derived.capabilities
+        g = caps.gravity
+        m = max(float(state.mass), 1.0)
+        t_c = self._effective_available_thrust(state)
+        a_brake_c_term = (
+            self._config.propulsion.max_throttle
+            * t_c
+            * math.cos(math.radians(self._config.envelope.terminal_max_tilt_deg))
+            / m
+            - g
+        )
+        if a_brake_c_term >= 0.05 * g:
+            v_td = float(self._config.envelope.touchdown_speed)
+            a_term_c = min(0.55 * a_brake_c_term, 0.25 * g)
+            h_flare_c = v_td * max(2.0 * caps.tau_att, 2.5 * caps.tau_thr, 2.5)
+            self._terminal.configure(
+                gravity=g,
+                handoff_alt=self._derived.h_gate,
+                decel=a_term_c,
+                flare_alt=h_flare_c,
+                max_vz=max(self._derived.v_gate * 1.25, v_td * 2.0),
+                kz=self._derived.terminal_kz,
+                kp_xy=self._derived.terminal_kp_xy,
+                kd_xy=self._derived.terminal_kd_xy,
+                entry_tilt_deg=self._derived.terminal_entry_tilt_deg,
+            )
+        if replan_descent:
+            self._active_plan = None
+            self._descent.refresh(
+                state,
+                target=self._gate_target,
+                available_thrust=t_c,
+                use_warm_start=False,
+            )
+            self._last_replan_ut = float(state.ut)
+
     def _build_planners(
-        self, plan_max_tilt_deg: float, *, can_hover: bool = True
+        self,
+        plan_max_tilt_deg: float,
+        *,
+        can_hover: bool = True,
+        meco_h_agl: float = 0.0,
+        plan_max_angular_rate_deg_s: float | None = None,
+        des_terminal_hold_s: float = 0.0,
     ) -> tuple[GfoldPlanner, GfoldPlanner]:
         env_plan = replace(
             self._config.envelope,
             plan_tilt_margin_deg=max(
                 self._config.envelope.max_tilt_deg - plan_max_tilt_deg, 0.0
             ),
+            max_angular_rate_deg_s=(
+                float(plan_max_angular_rate_deg_s)
+                if plan_max_angular_rate_deg_s is not None
+                else self._config.envelope.max_angular_rate_deg_s
+            ),
         )
         if self._injected_ascent is not None:
             ascent = self._injected_ascent
         else:
             asc_upright = (
-                3 if (can_hover or self._config.mode == HopMode.CONTINUOUS) else 1
+                3
+                if (
+                    can_hover
+                    or self._config.mode == HopMode.CONTINUOUS
+                    or meco_h_agl >= 1500.0
+                )
+                else 1
             )
             asc_cfg = GfoldConfig(
                 n_steps=self._config.n_steps,
@@ -1015,13 +1311,15 @@ class GrasshopperMission:
         if self._injected_descent is not None:
             descent = self._injected_descent
         else:
+            des_upright = 4 if (can_hover or meco_h_agl >= 1500.0) else 2
             des_cfg = GfoldConfig(
                 n_steps=self._config.n_steps,
                 propulsion=self._config.propulsion,
                 envelope=env_plan,
                 throttle_margin=self._config.throttle_margin,
                 enforce_glide_slope=True,
-                terminal_upright_nodes=4,
+                terminal_upright_nodes=des_upright,
+                terminal_hold_s=float(des_terminal_hold_s),
             )
             descent = GfoldPlanner(
                 GfoldSolver(self._body, self._drag, config=des_cfg),
@@ -1084,15 +1382,50 @@ class GrasshopperMission:
                 entry_tilt_deg=derived.terminal_entry_tilt_deg,
             )
 
-    def _refresh_gate_for_mass(self, state: FlightState) -> None:
+    def _refresh_gate_for_mass(
+        self, state: FlightState, *, h_agl: float | None = None
+    ) -> None:
         pad_z = float(self._pad_pos[2])
+        eff_thr = self._effective_available_thrust(state)
+        eng_tq = state.available_engine_torque
+        f_c = self._config.center_thrust_fraction
+        if self._center_engine_only and f_c is not None:
+            raw_thr = _available_thrust(state)
+            if self._full_available_thrust > 0.0 and raw_thr > eff_thr * 1.1:
+                scale = float(f_c)
+                eng_tq = TorquePair(
+                    Vector3(
+                        eng_tq.negative.x * scale,
+                        eng_tq.negative.y * scale,
+                        eng_tq.negative.z * scale,
+                    ),
+                    Vector3(
+                        eng_tq.positive.x * scale,
+                        eng_tq.positive.y * scale,
+                        eng_tq.positive.z * scale,
+                    ),
+                )
+        state_eff = replace(
+            state,
+            available_thrust=eff_thr,
+            max_thrust=eff_thr,
+            available_engine_torque=eng_tq,
+        )
+        h_ref = (
+            min(max(float(h_agl), 0.0), float(self._config.hop_altitude))
+            if h_agl is not None
+            else None
+        )
         derived = _derive_mission_params(
             self._body,
             self._drag,
-            state,
+            state_eff,
             self._config,
             pad_z=pad_z,
             include_meco=False,
+            center_engine_only=self._center_engine_only,
+            h_ref_for_mass=h_ref,
+            powered_pitch_torque_nm=self._effective_powered_torque(),
         )
         if self._derived is not None:
             derived = replace(
@@ -1135,6 +1468,10 @@ class GrasshopperMission:
             velocity=(0.0, 0.0, -float(self._config.envelope.touchdown_speed)),
         )
 
+        self._center_engine_only = False
+        self._full_available_thrust = _available_thrust(initial_state)
+        self._last_hs_t_ig = float("inf")
+
         derived = _derive_mission_params(
             self._body,
             self._drag,
@@ -1151,8 +1488,19 @@ class GrasshopperMission:
         )
 
         self._ascent, self._descent = self._build_planners(
-            derived.plan_max_tilt_deg, can_hover=derived.capabilities.can_hover
+            derived.plan_max_tilt_deg,
+            can_hover=derived.capabilities.can_hover,
+            meco_h_agl=derived.meco_h_agl,
+            plan_max_angular_rate_deg_s=(
+                0.85 * derived.capabilities.cmd_max_angular_rate_deg_s
+            ),
+            des_terminal_hold_s=(
+                2.0 * derived.capabilities.tau_att
+                if (derived.capabilities.can_hover or derived.meco_h_agl >= 1500.0)
+                else 0.0
+            ),
         )
+        self._reset_dob()
         self._guard.reset(initial_nose=(0.0, 0.0, 1.0), initial_throttle=0.0, engine_lit=False)
         self._ascent.reset()
         self._descent.reset()
@@ -1188,6 +1536,7 @@ class GrasshopperMission:
         *,
         max_tilt_deg: float | None = None,
         min_accel_z: float | None = None,
+        disturbance_accel: np.ndarray | None = None,
     ) -> tuple[float, np.ndarray, Vec3, Vec3]:
         assert self._derived is not None
         elapsed = max(0.0, float(state.ut) - float(plan.t0_ut))
@@ -1211,6 +1560,21 @@ class GrasshopperMission:
         )
         a_fb = np.array([a_fb_xy[0], a_fb_xy[1], a_fb_z], dtype=float)
         total_a = a_ff + a_fb
+        if disturbance_accel is not None:
+            caps = self._derived.capabilities
+            d_xy = 0.55 * np.asarray(disturbance_accel[:2], dtype=float)
+            d_xy_norm = float(np.linalg.norm(d_xy))
+            d_xy_max = 0.45 * caps.a_lat_plan
+            if d_xy_norm > d_xy_max and d_xy_norm > 1e-9:
+                d_xy = d_xy * (d_xy_max / d_xy_norm)
+            d_z = float(
+                np.clip(
+                    0.70 * float(disturbance_accel[2]),
+                    -0.35 * caps.gravity,
+                    0.35 * caps.gravity,
+                )
+            )
+            total_a = total_a - np.array([d_xy[0], d_xy[1], d_z], dtype=float)
         if min_accel_z is not None:
             total_a[2] = max(float(total_a[2]), float(min_accel_z))
 
@@ -1219,7 +1583,7 @@ class GrasshopperMission:
         throttle, nose, _, _ = allocate_accel(
             total_a,
             mass=mass,
-            available_thrust=_available_thrust(state),
+            available_thrust=self._effective_available_thrust(state),
             min_throttle=self._config.propulsion.min_throttle,
             max_throttle=self._config.propulsion.max_throttle,
             max_tilt_deg=limit_deg,
@@ -1270,7 +1634,12 @@ class GrasshopperMission:
             )
             if 0.0 < rem < self._derived.replan_min_tgo and dist_to_target <= freeze_radius:
                 return
-        planner.refresh(state, target=target, use_warm_start=use_warm_start)
+        planner.refresh(
+            state,
+            target=target,
+            available_thrust=self._effective_available_thrust(state),
+            use_warm_start=use_warm_start,
+        )
         self._last_replan_ut = now_ut
 
     def _update_legs(self, h_agl: float, vz: float) -> bool | None:
@@ -1352,7 +1721,7 @@ class GrasshopperMission:
         t_prealign = max(
             3.0 * caps.tau_att,
             math.radians(self._derived.plan_max_tilt_deg)
-            / math.radians(self._config.envelope.max_angular_rate_deg_s)
+            / math.radians(caps.cmd_max_angular_rate_deg_s)
             + 2.0 * caps.tau_att,
         )
 
@@ -1435,7 +1804,10 @@ class GrasshopperMission:
         u_span = max(u_hi - u_lo, 1e-3)
         u_trig = u_lo + self._config.relight_throttle_fraction * u_span
         a_trig = max(
-            u_trig * _available_thrust(state) / max(float(state.mass), 1.0) - caps.gravity,
+            u_trig
+            * self._effective_available_thrust(state)
+            / max(float(state.mass), 1.0)
+            - caps.gravity,
             0.5 * caps.a_brake_plan,
             0.5,
         )
@@ -1461,7 +1833,7 @@ class GrasshopperMission:
         gate_optimal = False
         if sol_fresh and sol is not None and sol.slack_violation < 1.0:
             t_mag = np.linalg.norm(sol.plan.thrusts, axis=1)
-            avail = _available_thrust(state)
+            avail = self._effective_available_thrust(state)
             u_arr = t_mag / max(avail, 1e-6)
             u0 = float(u_arr[0])
             u_mean = float(np.mean(u_arr))
@@ -1497,7 +1869,7 @@ class GrasshopperMission:
             div_margin = max(4.0, 2.0 * caps.cmd_tilt_margin_deg)
             gate_attitude = (
                 body_tilt >= self._derived.cmd_max_tilt_deg
-                and body_tilt >= cmd_ref_tilt + div_margin
+                and body_tilt > cmd_ref_tilt
                 and att_err_deg >= div_margin
             )
 
@@ -1520,7 +1892,7 @@ class GrasshopperMission:
 
         now_ut = float(state.ut)
         if dt is None:
-            step_dt = 0.02 if self._prev_ut is None else max(now_ut - self._prev_ut, 0.005)
+            step_dt = 0.02 if self._prev_ut is None else max(now_ut - self._prev_ut, 1e-4)
         else:
             step_dt = max(float(dt), 1e-4)
         self._prev_ut = now_ut
@@ -1597,11 +1969,39 @@ class GrasshopperMission:
                     if self._ascent_target.velocity is None
                     else vel[:2] - np.asarray(self._ascent_target.velocity[:2], dtype=float)
                 )
+                t_coast_ref = max(2.0 * self._derived.meco_t_up, 5.0)
+                lat_spd_tol = min(
+                    max(0.35 * self._derived.capabilities.a_lat_plan * 2.0, 1.5),
+                    max(15.0 / t_coast_ref, 1.5),
+                )
+                high_alt = self._derived.meco_h_agl >= 1500.0
+                caps_a = self._derived.capabilities
+                in_high_q_ascent = (
+                    self._drag is not None
+                    and _density_at(self._drag, pos) > 1e-5
+                    and float(vel[2]) > 60.0
+                )
+                if in_high_q_ascent:
+                    t_lead_asc = min(
+                        caps_a.autopilot_smoothing_s + 0.5 * caps_a.tau_att, 0.75
+                    )
+                    vel_meco_lead = (
+                        vel
+                        + _ballistic_accel(
+                            self._body, self._drag, pos, vel, float(state.mass)
+                        )
+                        * t_lead_asc
+                    )
+                    meco_nose: Vec3 = _coast_aero_nose(
+                        vel_meco_lead,
+                        max_tilt_deg=0.75 * self._derived.plan_max_tilt_deg,
+                    )
+                else:
+                    meco_nose = (0.0, 0.0, 1.0)
                 lat_spd_ok = (
                     True
-                    if self._derived.capabilities.can_hover
-                    else float(np.linalg.norm(lat_spd_err))
-                    <= max(0.35 * self._derived.capabilities.a_lat_plan * 2.0, 4.0)
+                    if (self._derived.capabilities.can_hover or high_alt)
+                    else float(np.linalg.norm(lat_spd_err)) <= lat_spd_tol
                 )
                 meco_due = (
                     (
@@ -1614,27 +2014,84 @@ class GrasshopperMission:
                         pred_apogee_agl >= self._config.hop_altitude * 1.03
                         and h_agl >= self._derived.pad_clear_height
                     )
-                    or rem <= 0.15
+                    or (
+                        rem <= 0.15
+                        and (
+                            self._derived.capabilities.can_hover
+                            or (pred_apogee_agl >= self._config.hop_altitude and lat_spd_ok)
+                        )
+                    )
                     or (h_agl >= self._config.hop_altitude and float(vel[2]) <= 0.0)
                 )
                 if meco_due:
-                    self._refresh_gate_for_mass(state)
+                    self._refresh_gate_for_mass(state, h_agl=h_agl)
                     self._active_plan = None
                     self._descent.reset()
                     self._last_replan_ut = -1e9
                     engine_lit = False
                     raw_throttle = 0.0
-                    raw_nose = (0.0, 0.0, 1.0)
+                    raw_nose = meco_nose
                     self._phase = HopPhase.COAST
-                elif self._derived.capabilities.can_hover:
-                    t_settle_meco = max(3.0 * self._derived.capabilities.tau_att, 1.5)
+                elif self._derived.capabilities.can_hover or high_alt or lat_spd_ok:
+                    aoa_cap_plan = min(
+                        0.5 * self._derived.plan_max_tilt_deg,
+                        2.0 * self._config.envelope.terminal_max_tilt_deg,
+                    )
+                    t_settle_meco = (
+                        max(
+                            aoa_cap_plan / max(caps_a.cmd_max_angular_rate_deg_s, 1.0)
+                            + 2.5 * caps_a.tau_att,
+                            3.5 * caps_a.tau_att,
+                            2.0,
+                        )
+                        if high_alt
+                        else max(3.0 * caps_a.tau_att, 1.5)
+                    )
+                    if pred_apogee_agl >= self._config.hop_altitude:
+                        t_meco_kin = 0.0
+                    elif float(vel[2]) > 5.0:
+                        a_thr_est = max(
+                            raw_throttle
+                            * caps_a.available_thrust
+                            / max(float(state.mass), 1.0),
+                            caps_a.a_min,
+                        )
+                        dh_apo_dt = float(vel[2]) * (a_thr_est / max(caps_a.gravity, 0.1))
+                        t_meco_kin = (
+                            self._config.hop_altitude - pred_apogee_agl
+                        ) / max(dh_apo_dt, 1.0)
+                    else:
+                        t_meco_kin = float("inf")
+                    t_rem_meco = (
+                        min(rem, t_meco_kin)
+                        if self._ascent.last_error is None
+                        else t_meco_kin
+                    )
                     near_meco_xy = lat_err <= lat_tol and (
-                        rem <= t_settle_meco
+                        t_rem_meco <= t_settle_meco
                         or pred_apogee_agl >= 0.94 * self._config.hop_altitude
                     )
-                    if near_meco_xy or pred_apogee_agl >= 0.98 * self._config.hop_altitude:
-                        raw_nose = (0.0, 0.0, 1.0)
-                        tilt_override = self._config.envelope.terminal_max_tilt_deg
+                    high_alt_settle = high_alt and t_rem_meco <= t_settle_meco
+                    if (
+                        high_alt_settle
+                        or near_meco_xy
+                        or pred_apogee_agl >= 0.98 * self._config.hop_altitude
+                    ):
+                        raw_nose = meco_nose
+                        tilt_override = min(
+                            self._derived.cmd_max_tilt_deg,
+                            max(
+                                self._config.envelope.terminal_max_tilt_deg,
+                                tilt_angle_deg(meco_nose) + 0.5,
+                            ),
+                        )
+                    elif high_alt and in_high_q_ascent:
+                        aoa_cap = (
+                            self._config.envelope.terminal_max_tilt_deg
+                            if self._ascent.last_error is not None
+                            else aoa_cap_plan
+                        )
+                        raw_nose = _clamp_angle_to_ref(raw_nose, meco_nose, aoa_cap)
             else:
                 apex_err = float(
                     np.linalg.norm(pos - np.asarray(self._apex_target.position, dtype=float))
@@ -1693,6 +2150,7 @@ class GrasshopperMission:
             )
             if hover_elapsed >= self._config.hover_duration and plan_fresh:
                 self._refresh_gate_for_mass(state)
+                self._reset_dob()
                 self._descent.refresh(state, target=self._gate_target)
                 self._last_replan_ut = now_ut
                 self._phase = HopPhase.POWERED_DESCENT
@@ -1700,11 +2158,28 @@ class GrasshopperMission:
         elif self._phase == HopPhase.COAST:
             engine_lit = False
             raw_throttle = 0.0
-            aero_nose: Vec3 = (
-                _coast_aero_nose(vel, max_tilt_deg=0.75 * self._derived.plan_max_tilt_deg)
-                if (self._drag is not None and _density_at(self._drag, pos) > 1e-5)
-                else (0.0, 0.0, 1.0)
-            )
+            caps_c = self._derived.capabilities
+            if self._drag is not None and _density_at(self._drag, pos) > 1e-5:
+                lead_blend = min(max((float(vel[2]) - 15.0) / 50.0, 0.0), 1.0)
+                if lead_blend > 0.0:
+                    t_lead_c = (
+                        min(caps_c.autopilot_smoothing_s + 0.5 * caps_c.tau_att, 0.75)
+                        * lead_blend
+                    )
+                    vel_aero = (
+                        vel
+                        + _ballistic_accel(
+                            self._body, self._drag, pos, vel, float(state.mass)
+                        )
+                        * t_lead_c
+                    )
+                else:
+                    vel_aero = vel
+                aero_nose: Vec3 = _coast_aero_nose(
+                    vel_aero, max_tilt_deg=0.75 * self._derived.plan_max_tilt_deg
+                )
+            else:
+                aero_nose = (0.0, 0.0, 1.0)
             raw_nose = aero_nose
             solver_err = self._descent.last_error
 
@@ -1712,7 +2187,36 @@ class GrasshopperMission:
                 self._body, self._drag, pos, vel, float(state.mass), pad_z, dt=0.1
             )
             t_to_apex_coast = t_to_apex
-            caps_c = self._derived.capabilities
+
+            # Tier 1: switch to center engine in coast if already light enough for hover.
+            f_c = self._config.center_thrust_fraction
+            if (
+                f_c is not None
+                and not self._center_engine_only
+                and not caps_c.can_hover
+                and (float(vel[2]) <= 0.5 or t_to_apex <= 2.0)
+            ):
+                t_c = self._full_available_thrust * float(f_c)
+                m_cur = max(float(state.mass), 1.0)
+                u_lo_c, u_hi_c = self._config.propulsion.planning_bounds(
+                    self._config.throttle_margin
+                )
+                a_min_c = u_lo_c * t_c / m_cur
+                a_brake_c_plan = (
+                    u_hi_c
+                    * t_c
+                    * math.cos(math.radians(self._derived.plan_max_tilt_deg))
+                    / m_cur
+                    - caps_c.gravity
+                )
+                if a_min_c < caps_c.gravity and a_brake_c_plan >= 0.25 * caps_c.gravity:
+                    self._activate_center_engine(
+                        state, h_agl=h_agl, replan_descent=False
+                    )
+                    self._descent.reset()
+                    self._last_replan_ut = -1e9
+                    caps_c = self._derived.capabilities
+
             if caps_c.can_hover:
                 if (
                     (float(vel[2]) <= 0.5 or t_to_apex <= 1.0)
@@ -1737,15 +2241,16 @@ class GrasshopperMission:
                     self._descent.refresh(
                         pred_state,
                         target=self._gate_target,
+                        available_thrust=self._effective_available_thrust(state),
                         use_warm_start=False,
                     )
                     self._last_replan_ut = now_ut
             elif float(vel[2]) <= 0.5 or t_to_apex <= 3.0:
                 have_sol = self._descent.latest_solution() is not None
                 query_period = (
-                    max(4.0 * self._config.replan_period, 1.0)
-                    if have_sol
-                    else self._config.replan_period
+                    self._config.replan_period
+                    if (not have_sol or self._last_hs_t_ig <= 6.0)
+                    else max(4.0 * self._config.replan_period, 1.0)
                 )
                 if now_ut - self._last_replan_ut >= query_period:
                     a_min_net = max(caps_c.a_min_plan - caps_c.gravity, 0.1 * caps_c.gravity)
@@ -1765,6 +2270,7 @@ class GrasshopperMission:
                     )
                     if ig is not None and ig[0] > 0.15:
                         t_ig, r_ig, v_ig = ig
+                        self._last_hs_t_ig = t_ig
                         pred_state = replace(
                             state,
                             ut=now_ut + t_ig,
@@ -1774,6 +2280,7 @@ class GrasshopperMission:
                         self._descent.refresh(
                             pred_state,
                             target=self._gate_target,
+                            available_thrust=self._effective_available_thrust(state),
                             use_warm_start=have_sol,
                         )
                     self._last_replan_ut = now_ut
@@ -1798,9 +2305,13 @@ class GrasshopperMission:
                         sol.plan if (use_sol_plan and sol is not None) else None
                     )
                     self._phase = HopPhase.POWERED_DESCENT
+                    self._reset_dob()
                     engine_lit = True
                     self._descent.refresh(
-                        state, target=self._gate_target, use_warm_start=True
+                        state,
+                        target=self._gate_target,
+                        available_thrust=self._effective_available_thrust(state),
+                        use_warm_start=True,
                     )
                     self._last_replan_ut = now_ut
                     if self._active_plan is not None:
@@ -1814,7 +2325,10 @@ class GrasshopperMission:
                         )
                     else:
                         raw_throttle, nose_arr, tilt_override = self._terminal.compute(
-                            state, pad_position=self._pad_pos, h_agl=h_agl
+                            state,
+                            pad_position=self._pad_pos,
+                            h_agl=h_agl,
+                            available_thrust=self._effective_available_thrust(state),
                         )
                         raw_nose = (
                             float(nose_arr[0]),
@@ -1825,11 +2339,48 @@ class GrasshopperMission:
         elif self._phase == HopPhase.POWERED_DESCENT:
             engine_lit = True
             solver_err = self._descent.last_error
+            caps_d = self._derived.capabilities
+            self._update_dob(state, pos, vel, now_ut)
+
+            # Tier 2: mid-burn 3->1 switchdown once center engine can safely brake to gate.
+            f_c = self._config.center_thrust_fraction
+            if (
+                f_c is not None
+                and not self._center_engine_only
+                and not caps_d.can_hover
+                and h_agl > self._derived.h_gate + self._derived.vessel_length
+                and float(vel[2]) < 0.0
+            ):
+                t_c = self._full_available_thrust * float(f_c)
+                m_cur = max(float(state.mass), 1.0)
+                u_lo_c, u_hi_c = self._config.propulsion.planning_bounds(
+                    self._config.throttle_margin
+                )
+                a_min_c = u_lo_c * t_c / m_cur
+                a_brake_c_plan = (
+                    u_hi_c
+                    * t_c
+                    * math.cos(math.radians(self._derived.plan_max_tilt_deg))
+                    / m_cur
+                    - caps_d.gravity
+                )
+                if a_min_c < caps_d.gravity and a_brake_c_plan >= 0.15 * caps_d.gravity:
+                    v_dn_d = -float(vel[2])
+                    a_req_d = max(
+                        v_dn_d * v_dn_d - self._derived.v_gate * self._derived.v_gate,
+                        0.0,
+                    ) / (2.0 * max(h_agl - self._derived.h_gate, 1.0))
+                    if a_req_d <= 0.60 * a_brake_c_plan:
+                        self._activate_center_engine(
+                            state, h_agl=h_agl, replan_descent=True
+                        )
+
             self._accept_replan(self._descent.latest_plan(), now_ut)
             self._maybe_replan(
                 self._descent, state, self._gate_target, now_ut=now_ut, h_agl=h_agl
             )
 
+            eff_thr_d = self._effective_available_thrust(state)
             if self._active_plan is not None:
                 min_accel_z: float | None = None
                 if float(vel[2]) < -self._derived.v_gate and h_agl > self._derived.h_gate:
@@ -1843,7 +2394,7 @@ class GrasshopperMission:
                     g_cur = self._derived.capabilities.gravity
                     a_brake_plan_now = max(
                         u_hi_plan
-                        * _available_thrust(state)
+                        * eff_thr_d
                         / max(float(state.mass), 1.0)
                         * math.cos(math.radians(self._derived.plan_max_tilt_deg))
                         - g_cur,
@@ -1851,14 +2402,67 @@ class GrasshopperMission:
                     )
                     if a_req_stop >= 0.80 * a_brake_plan_now:
                         min_accel_z = g_cur + 1.08 * a_req_stop
-                raw_throttle, nose_arr, des_p, des_v = self._track_plan(
-                    self._active_plan, state, min_accel_z=min_accel_z
+                rem_est = max(
+                    self._active_plan.duration
+                    - max(now_ut - self._active_plan.t0_ut, 0.0),
+                    0.0,
                 )
+                if float(vel[2]) < -self._derived.v_gate and h_agl > self._derived.h_gate:
+                    t_gate_kin = (
+                        2.0
+                        * (h_agl - self._derived.h_gate)
+                        / max(-float(vel[2]) + self._derived.v_gate, 1.0)
+                    )
+                    t_rem_funnel = min(rem_est, t_gate_kin)
+                elif h_agl <= self._derived.h_gate:
+                    t_rem_funnel = 0.0
+                else:
+                    t_rem_funnel = rem_est
+                term_deg = float(self._config.envelope.terminal_max_tilt_deg)
+                om_plan = max(0.85 * caps_d.cmd_max_angular_rate_deg_s, 1.0)
+                use_funnel = caps_d.can_hover or self._derived.meco_h_agl >= 1500.0
+                t_hold = 2.0 * caps_d.tau_att if use_funnel else 0.0
+                t_funnel = (
+                    max(self._derived.plan_max_tilt_deg - term_deg, 0.0) / om_plan
+                    + t_hold
+                )
+                funnel_tilt_deg: float | None = (
+                    min(
+                        self._derived.cmd_max_tilt_deg,
+                        term_deg + om_plan * max(t_rem_funnel - t_hold, 0.0),
+                    )
+                    if use_funnel
+                    else None
+                )
+                s_lat = min(
+                    max((t_rem_funnel - 0.5 * t_funnel) / max(0.5 * t_funnel, 0.5), 0.0),
+                    1.0,
+                )
+                dob_for_track = np.array(
+                    [
+                        self._a_dist_hat[0] * s_lat,
+                        self._a_dist_hat[1] * s_lat,
+                        self._a_dist_hat[2],
+                    ],
+                    dtype=float,
+                )
+                raw_throttle, nose_arr, des_p, des_v = self._track_plan(
+                    self._active_plan,
+                    state,
+                    max_tilt_deg=funnel_tilt_deg,
+                    min_accel_z=min_accel_z,
+                    disturbance_accel=dob_for_track,
+                )
+                if funnel_tilt_deg is not None:
+                    tilt_override = funnel_tilt_deg
                 raw_nose = (float(nose_arr[0]), float(nose_arr[1]), float(nose_arr[2]))
                 rem = self._active_plan.duration - max(now_ut - self._active_plan.t0_ut, 0.0)
             else:
                 raw_throttle, nose_arr, tilt_override = self._terminal.compute(
-                    state, pad_position=self._pad_pos, h_agl=h_agl
+                    state,
+                    pad_position=self._pad_pos,
+                    h_agl=h_agl,
+                    available_thrust=eff_thr_d,
                 )
                 raw_nose = (float(nose_arr[0]), float(nose_arr[1]), float(nose_arr[2]))
                 rem = 999.0
@@ -1875,7 +2479,7 @@ class GrasshopperMission:
             elif h_agl <= self._derived.h_gate or (
                 rem <= 0.25 and h_agl <= 1.15 * self._derived.h_gate
             ):
-                self._refresh_gate_for_mass(state)
+                self._refresh_gate_for_mass(state, h_agl=h_agl)
                 self._phase = HopPhase.TERMINAL_TOUCHDOWN
                 self._contact_start_ut = None
 
@@ -1887,16 +2491,67 @@ class GrasshopperMission:
                 if (over_lz and float(state.surface_altitude) > 0.0)
                 else h_agl
             )
+            v_td = self._config.envelope.touchdown_speed
+
+            # Tier 3: terminal 3->1 switchdown accounting for throttle-ramp transient.
+            f_c = self._config.center_thrust_fraction
+            if (
+                f_c is not None
+                and not self._center_engine_only
+                and not self._derived.capabilities.can_hover
+            ):
+                g_t = self._derived.capabilities.gravity
+                m_t = max(float(state.mass), 1.0)
+                t_c = self._full_available_thrust * float(f_c)
+                a_min_c_phys = self._config.propulsion.min_throttle * t_c / m_t
+                a_brake_c_term = (
+                    self._config.propulsion.max_throttle
+                    * t_c
+                    * math.cos(math.radians(self._config.envelope.terminal_max_tilt_deg))
+                    / m_t
+                    - g_t
+                )
+                if a_min_c_phys < 0.90 * g_t and a_brake_c_term >= 0.05 * g_t:
+                    u_cur = max(
+                        self._guard._prev_throttle,  # noqa: SLF001
+                        self._config.propulsion.min_throttle,
+                    )
+                    u_hover_c = min(
+                        g_t * m_t / max(t_c, 1e-6),
+                        self._config.propulsion.max_throttle,
+                    )
+                    tau_ramp = (
+                        max(u_hover_c - u_cur, 0.0)
+                        / self._config.propulsion.max_throttle_rate
+                    )
+                    dv_ramp = 0.5 * max(g_t - u_cur * t_c / m_t, 0.0) * tau_ramp
+                    v_dn_t = max(-float(vel[2]), 0.0)
+                    dh_ramp = (v_dn_t + 0.5 * dv_ramp) * tau_ramp
+                    v_after = v_dn_t + dv_ramp
+                    h_after = h_td - dh_ramp
+                    if (
+                        h_after > 1.5
+                        and max(v_after * v_after - v_td * v_td, 0.0)
+                        / (2.0 * max(h_after - 0.5, 0.5))
+                        <= 0.60 * a_brake_c_term
+                    ):
+                        self._activate_center_engine(
+                            state, h_agl=h_td, replan_descent=False
+                        )
+
             raw_throttle, nose_arr, tilt_override = self._terminal.compute(
-                state, pad_position=self._pad_pos, h_agl=h_td
+                state,
+                pad_position=self._pad_pos,
+                h_agl=h_td,
+                available_thrust=self._effective_available_thrust(state),
             )
             raw_nose = (float(nose_arr[0]), float(nose_arr[1]), float(nose_arr[2]))
             des_p = self._landing_target.position
             des_v = self._landing_target.velocity
 
-            v_td = self._config.envelope.touchdown_speed
+            can_hover_td = self._can_hover_terminal(state)
             if float(vel[2]) > max(2.5 * v_td, 2.5) and (
-                not self._derived.capabilities.can_hover
+                not can_hover_td
                 or h_td > max(1.5 * self._derived.h_gate, 15.0)
                 or h_td <= 1.0
                 or float(vel[2]) > 5.0
@@ -1909,15 +2564,15 @@ class GrasshopperMission:
             else:
                 debounce = (
                     self._config.touchdown_debounce_s
-                    if self._derived.capabilities.can_hover
+                    if can_hover_td
                     else min(self._config.touchdown_debounce_s, 0.04)
                 )
                 in_contact = (
                     state.landed and h_td < max(0.25 * self._derived.vessel_length, 2.0)
                 ) or (
                     h_td <= 0.08
-                    and abs(float(vel[2])) < max(1.5 * v_td, 1.2)
-                    and speed < max(2.2 * v_td, 1.8)
+                    and abs(float(vel[2])) < 0.15
+                    and speed < 0.30
                 )
                 if in_contact:
                     if self._contact_start_ut is None:
@@ -1956,6 +2611,7 @@ class GrasshopperMission:
             step_dt,
             engine_lit=engine_lit,
             max_tilt_deg=tilt_override,
+            max_angular_rate_deg_s=self._derived.capabilities.cmd_max_angular_rate_deg_s,
         )
         legs_cmd = self._update_legs(h_agl, float(vel[2]))
         brakes_cmd = self._update_brakes(vz=float(vel[2]), t_to_apex=t_to_apex_coast)
@@ -1974,4 +2630,5 @@ class GrasshopperMission:
             restarts_used=self._restarts_used,
             solver_error=solver_err,
             brakes=brakes_cmd,
+            center_engine_only=self._center_engine_only,
         )

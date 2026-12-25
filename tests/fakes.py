@@ -19,6 +19,7 @@ class FakeAutoPilot:
         self.up_reference: Vector | None = None
         self.target_roll: float | None = None
         self.target_smoothing_time = 0.0
+        self.pitch_yaw_attenuation_angle = 1.0
 
 
 class FakeControl:

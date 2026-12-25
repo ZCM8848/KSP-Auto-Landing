@@ -71,6 +71,9 @@ class GfoldConfig:
     terminal_upright_nodes: int = 3
     """Number of trailing intervals constrained to ``terminal_max_tilt_deg``."""
 
+    terminal_hold_s: float = 0.0
+    """Optional upright hold duration (s) before terminal handoff."""
+
     glide_slope_slack_weight: float = 1.0e3
     """Exact-penalty weight on glide-slope cone slack (prevents infeasibility)."""
 
@@ -78,7 +81,13 @@ class GfoldConfig:
     """Quadratic regularization on ``Δu`` to suppress chatter without loosening
     the lossless SOCP gap."""
 
-    solvers: tuple[str, ...] = ("ECOS", "CLARABEL", "QOCO")
+    enforce_slew_rate: bool = True
+    """Enforce a soft convex thrust-axis angular-rate limit across nodes."""
+
+    slew_slack_weight: float = 1.0
+    """Penalty weight on thrust-axis slew-rate slack (prevents infeasibility)."""
+
+    solvers: tuple[str, ...] = ("CLARABEL", "ECOS", "QOCO")
     """Ordered CVXPY solver preference (first installed solver that succeeds)."""
 
     tf_grid_points: int = 11
@@ -123,6 +132,14 @@ class GfoldConfig:
             )
         if self.drag_passes < 1:
             raise ValueError(f"drag_passes must be >= 1, got {self.drag_passes}")
+        if self.slew_slack_weight < 0.0:
+            raise ValueError(
+                f"slew_slack_weight must be >= 0, got {self.slew_slack_weight}"
+            )
+        if self.terminal_hold_s < 0.0:
+            raise ValueError(
+                f"terminal_hold_s must be >= 0, got {self.terminal_hold_s}"
+            )
         if not self.solvers:
             raise ValueError("solvers must not be empty")
 
@@ -151,6 +168,9 @@ class GfoldSolution:
 
     slack_violation: float
     """Glide-slope cone slack used (m); 0.0 means strictly inside the cone."""
+
+    slew_violation: float = 0.0
+    """Sum of thrust-axis angular-rate slack used (m/s^2); 0.0 means strictly feasible."""
 
 
 def _skew(omega: np.ndarray) -> np.ndarray:
@@ -198,6 +218,7 @@ class _CompiledSocp:
         self.u = cp.Variable((n + 1, 3), name="u")
         self.sigma = cp.Variable(n + 1, nonneg=True, name="sigma")
         self.s_gs = cp.Variable(nonneg=True, name="s_gs")
+        self.s_slew = cp.Variable(n, nonneg=True, name="s_slew")
 
         # Parameters (every term multiplying a Variable is linear in Parameters)
         self.dt = cp.Parameter(nonneg=True, name="dt")
@@ -218,6 +239,8 @@ class _CompiledSocp:
         self.dt_a_ext = cp.Parameter((n + 1, 3), name="dt_a_ext")
         self.floor_z = cp.Parameter(name="floor_z")
         self.sigma_step_max = cp.Parameter(nonneg=True, name="sigma_step_max")
+        self.tan_dtheta_step = cp.Parameter(nonneg=True, name="tan_dtheta_step")
+        self.cos_tilt_max = cp.Parameter(n + 1, nonneg=True, name="cos_tilt_max")
 
         constraints: list[Any] = [
             self.r[0] == self.r0,
@@ -280,14 +303,8 @@ class _CompiledSocp:
         constraints.append(self.sigma[1:] - self.sigma[:-1] <= self.sigma_step_max)
         constraints.append(self.sigma[:-1] - self.sigma[1:] <= self.sigma_step_max)
 
-        # Pointing cone: tighter upright constraint on final nodes
-        cos_plan = math.cos(math.radians(config.envelope.plan_max_tilt_deg))
-        cos_term = math.cos(math.radians(config.envelope.terminal_max_tilt_deg))
-        split = n + 1 - config.terminal_upright_nodes
-        if split > 0:
-            constraints.append(self.u[:split, 2] >= cos_plan * self.sigma[:split])
-        if config.terminal_upright_nodes > 0:
-            constraints.append(self.u[split:, 2] >= cos_term * self.sigma[split:])
+        # Pointing cone: per-node cosine ceiling (supports slew-paced stand-up funnel)
+        constraints.append(self.u[:, 2] >= cp.multiply(self.cos_tilt_max, self.sigma))
 
         # Approach glide-slope cone (exact-penalty slack keeps solver robust)
         if config.enforce_glide_slope and n >= 2:
@@ -298,16 +315,25 @@ class _CompiledSocp:
                 cp.norm(lat_diff, axis=1) <= tan_gs * height + self.s_gs
             )
 
+        # Soft convex thrust-axis slew-rate constraint coupled strictly to u
+        # (never sigma) so lossless convexification stays exact.
+        g_ref = max(float(body.surface_gravity), 1.0)
+        obj_expr = -self.z[n] + float(config.glide_slope_slack_weight) * self.s_gs
+        if config.enforce_slew_rate:
+            avg_uz = 0.5 * (self.u[:-1, 2] + self.u[1:, 2])
+            constraints.append(
+                cp.norm(self.u[1:, :2] - self.u[:-1, :2], axis=1)
+                <= avg_uz * self.tan_dtheta_step + self.s_slew
+            )
+            obj_expr = obj_expr + (float(config.slew_slack_weight) / g_ref) * cp.sum(
+                self.s_slew
+            )
+
         # Keep u smooth to suppress chatter, without penalizing diff(sigma)
         # (penalizing sigma prevents it from collapsing tight onto ||u||).
-        g_ref = max(float(body.surface_gravity), 1.0)
         smooth_scale = float(config.smoothness_weight) / (float(n) * g_ref * g_ref)
         smooth_term = smooth_scale * cp.sum_squares(cp.diff(self.u, axis=0))
-        objective = cp.Minimize(
-            -self.z[n]
-            + float(config.glide_slope_slack_weight) * self.s_gs
-            + smooth_term
-        )
+        objective = cp.Minimize(obj_expr + smooth_term)
         self.problem = cp.Problem(objective, constraints)
 
 
@@ -446,64 +472,127 @@ class GfoldSolver:
             * dt
             * 1.1
         )
+        if self._config.enforce_slew_rate:
+            omega_rad = math.radians(float(self._config.envelope.max_angular_rate_deg_s))
+            socp.tan_dtheta_step.value = math.tan(min(omega_rad * dt, math.radians(45.0)))
+
+        plan_deg = float(self._config.envelope.plan_max_tilt_deg)
+        term_deg = float(self._config.envelope.terminal_max_tilt_deg)
+        n_up = int(self._config.terminal_upright_nodes)
+        if n_up > 0:
+            if self._config.enforce_slew_rate and self._config.terminal_hold_s > 0.0:
+                t_rem = (n - np.arange(n + 1, dtype=float)) * dt
+                t_hold = max(float(n_up - 1) * dt, float(self._config.terminal_hold_s))
+                omega_deg_s = float(self._config.envelope.max_angular_rate_deg_s)
+                theta_deg = np.minimum(
+                    plan_deg,
+                    term_deg + omega_deg_s * np.maximum(t_rem - t_hold, 0.0),
+                )
+            else:
+                theta_deg = np.full(n + 1, plan_deg, dtype=float)
+                split = n + 1 - n_up
+                theta_deg[split:] = term_deg
+        else:
+            theta_deg = np.full(n + 1, plan_deg, dtype=float)
+        socp.cos_tilt_max.value = np.cos(np.radians(theta_deg))
 
         acceptable = {cp.OPTIMAL, cp.OPTIMAL_INACCURATE}
+        definite_infeasible = {cp.INFEASIBLE, cp.UNBOUNDED}
         t_start = time.perf_counter()
-        solved_with: str | None = None
+        best_sol: GfoldSolution | None = None
+        z_init_val = math.log(m0)
+        z_dry_val = math.log(max(dry_mass, _MIN_MASS))
+        times = np.linspace(0.0, float(tf), n + 1)
         for solver_name in self._available_solvers():
             try:
                 socp.problem.solve(solver=solver_name, warm_start=True)
             except Exception:
                 continue
-            if socp.problem.status in acceptable and socp.r.value is not None:
-                solved_with = solver_name
+            if socp.problem.status in definite_infeasible:
+                if best_sol is None:
+                    break
+                continue
+            if socp.problem.status not in acceptable or socp.r.value is None:
+                continue
+            r_cand = np.asarray(socp.r.value, dtype=float)
+            v_cand = np.asarray(socp.v.value, dtype=float)
+            z_cand = np.asarray(socp.z.value, dtype=float).reshape(-1)
+            u_cand = np.asarray(socp.u.value, dtype=float)
+            sig_cand = np.asarray(socp.sigma.value, dtype=float).reshape(-1)
+            if not (
+                np.all(np.isfinite(r_cand))
+                and np.all(np.isfinite(v_cand))
+                and np.all(np.isfinite(z_cand))
+                and np.all(np.isfinite(u_cand))
+                and np.all(np.isfinite(sig_cand))
+            ):
+                continue
+            # Reject numerically corrupt OPTIMAL_INACCURATE primal solutions.
+            if (
+                np.max(np.abs(r_cand[0] - r0)) > 0.15
+                or np.max(np.abs(r_cand[-1] - rf)) > 0.15
+                or np.max(np.abs(v_cand[0] - v0)) > 0.15
+                or np.max(np.abs(v_cand[-1] - vf)) > 0.15
+                or abs(float(z_cand[0]) - z_init_val) > 1e-3
+                or np.max(
+                    np.abs(
+                        (r_cand[1:] - r_cand[:-1])
+                        - 0.5 * dt * (v_cand[:-1] + v_cand[1:])
+                    )
+                )
+                > 0.1
+                or np.max(z_cand[1:] - z_cand[:-1]) > 1e-5
+                or np.max(
+                    np.abs(
+                        (z_cand[1:] - z_cand[:-1])
+                        + 0.5 * dt * alpha * (sig_cand[:-1] + sig_cand[1:])
+                    )
+                )
+                > 1e-3
+                or float(np.min(z_cand)) < z_dry_val - 1e-3
+                or m0 - math.exp(float(z_cand[-1])) < -1e-2
+                or np.max(np.linalg.norm(u_cand, axis=1) - sig_cand) > 0.05
+            ):
+                continue
+            s_gs_val = float(socp.s_gs.value) if socp.s_gs.value is not None else 0.0
+            slew_val = (
+                float(np.sum(socp.s_slew.value))
+                if (self._config.enforce_slew_rate and socp.s_slew.value is not None)
+                else 0.0
+            )
+            masses = np.exp(z_cand)
+            thrusts = masses[:, None] * u_cand
+            u_norm = np.linalg.norm(u_cand, axis=1)
+            gap = float(np.max((sig_cand - u_norm) / np.maximum(sig_cand, 1e-6)))
+            plan = Plan(
+                t0_ut=float(t0_ut),
+                times=times,
+                positions=r_cand,
+                velocities=v_cand,
+                masses=masses,
+                thrusts=thrusts,
+                iterations=1,
+                cost=float(m0 - masses[-1]),
+                converged=socp.problem.status == cp.OPTIMAL,
+            )
+            cand_sol = GfoldSolution(
+                plan=plan,
+                tf=float(tf),
+                fuel_used=float(m0 - masses[-1]),
+                lossless_gap=gap,
+                solve_time_ms=(time.perf_counter() - t_start) * 1000.0,
+                solver_name=solver_name,
+                slack_violation=max(s_gs_val, 0.0),
+                slew_violation=max(slew_val, 0.0),
+            )
+            if best_sol is None or (
+                cand_sol.lossless_gap < best_sol.lossless_gap
+                and cand_sol.slack_violation <= best_sol.slack_violation + 0.5
+            ):
+                best_sol = cand_sol
+            if socp.problem.status == cp.OPTIMAL or gap <= 5e-4:
                 break
-        solve_ms = (time.perf_counter() - t_start) * 1000.0
-        if solved_with is None:
-            return None
-
-        r_val = np.asarray(socp.r.value, dtype=float)
-        v_val = np.asarray(socp.v.value, dtype=float)
-        z_val = np.asarray(socp.z.value, dtype=float).reshape(-1)
-        u_val = np.asarray(socp.u.value, dtype=float)
-        sig_val = np.asarray(socp.sigma.value, dtype=float).reshape(-1)
-        s_gs_val = float(socp.s_gs.value) if socp.s_gs.value is not None else 0.0
-
-        if not (
-            np.all(np.isfinite(r_val))
-            and np.all(np.isfinite(v_val))
-            and np.all(np.isfinite(z_val))
-            and np.all(np.isfinite(u_val))
-            and np.all(np.isfinite(sig_val))
-        ):
-            return None
-
-        masses = np.exp(z_val)
-        thrusts = masses[:, None] * u_val
-        u_norm = np.linalg.norm(u_val, axis=1)
-        gap = float(np.max((sig_val - u_norm) / np.maximum(sig_val, 1e-6)))
-        times = np.linspace(0.0, float(tf), n + 1)
-
-        plan = Plan(
-            t0_ut=float(t0_ut),
-            times=times,
-            positions=r_val,
-            velocities=v_val,
-            masses=masses,
-            thrusts=thrusts,
-            iterations=1,
-            cost=float(m0 - masses[-1]),
-            converged=socp.problem.status == cp.OPTIMAL,
-        )
-        return GfoldSolution(
-            plan=plan,
-            tf=float(tf),
-            fuel_used=float(m0 - masses[-1]),
-            lossless_gap=gap,
-            solve_time_ms=solve_ms,
-            solver_name=solved_with,
-            slack_violation=max(s_gs_val, 0.0),
-        )
+        return best_sol
 
     def _nominal_ref(
         self,
@@ -706,18 +795,37 @@ class GfoldSolver:
                 h_rise = max(dz, 0.0)
                 v_up = max(v0z, 0.0)
                 t_acc_min = max(dvz, 0.0) / a_up_max
-                # Time to climb h_rise at max upward accel (or decel under g if v0z > vfz)
-                if v_up > max(vfz, 0.0) and h_rise > 0.0:
-                    disc = max(v_up * v_up - 2.0 * g * h_rise, 0.0)
-                    t_coast = (v_up - math.sqrt(disc)) / g
-                    t_bb = max(t_acc_min, t_coast, 2.0 * h_rise / max(v_up + max(vfz, 0.0), 1.0))
-                else:
-                    t_bb = max(
-                        t_acc_min,
-                        math.sqrt(2.0 * h_rise / max(a_up_max, 0.2 * g)),
+                t_rise_min = (
+                    (-v_up + math.sqrt(v_up * v_up + 2.0 * a_up_max * h_rise)) / a_up_max
+                    if h_rise > 0.0
+                    else 0.0
+                )
+                if a_min0 * cos_plan >= g:
+                    # Non-hover ascent: tighten bracket around narrow feasible climb window.
+                    a_net_min = max(a_min0 * cos_plan - g, 0.1 * g)
+                    t_rise_max = (
+                        (-v_up + math.sqrt(v_up * v_up + 2.0 * a_net_min * h_rise))
+                        / a_net_min
+                        if h_rise > 0.0
+                        else 0.0
                     )
-                t_lo = max(self._config.min_tf, 0.65 * max(t_bb, t_lat))
-                t_hi = max(t_lo + 10.0, 2.8 * max(t_bb, t_lat, 4.0) + 10.0)
+                    t_kin = 2.0 * h_rise / max(v_up + max(vfz, 0.0), 1.0)
+                    t_lo = max(self._config.min_tf, 0.65 * max(t_acc_min, t_rise_min, t_lat))
+                    t_hi = max(t_lo + 2.0, 1.45 * max(t_rise_max, t_kin, t_lat))
+                else:
+                    # Time to climb h_rise at max upward accel (or decel under g if v0z > vfz)
+                    if v_up > max(vfz, 0.0) and h_rise > 0.0:
+                        disc = max(v_up * v_up - 2.0 * g * h_rise, 0.0)
+                        t_coast = (v_up - math.sqrt(disc)) / g
+                        t_bb = max(
+                            t_acc_min,
+                            t_coast,
+                            2.0 * h_rise / max(v_up + max(vfz, 0.0), 1.0),
+                        )
+                    else:
+                        t_bb = max(t_acc_min, t_rise_min)
+                    t_lo = max(self._config.min_tf, 0.65 * max(t_bb, t_lat))
+                    t_hi = max(t_lo + 10.0, 2.8 * max(t_bb, t_lat, 4.0) + 10.0)
             t_hi = min(self._config.max_tf, t_fuel_max * 0.98, t_hi)
 
         if t_hi <= t_lo:
@@ -726,9 +834,13 @@ class GfoldSolver:
 
     def _objective_cost(self, sol: GfoldSolution) -> float:
         gap_pen = 1.0e5 * max(sol.lossless_gap - 1e-3, 0.0)
+        g_ref = max(float(self._body.surface_gravity), 1.0)
+        m0 = float(sol.plan.masses[0]) if len(sol.plan.masses) > 0 else 1.0
+        slew_pen = self._config.slew_slack_weight * (m0 / g_ref) * sol.slew_violation
         return (
             sol.fuel_used
             + self._config.glide_slope_slack_weight * sol.slack_violation
+            + slew_pen
             + gap_pen
         )
 
@@ -917,7 +1029,7 @@ class GfoldSolver:
             is_clean = (
                 cand is not None
                 and cand.slack_violation <= max(best.slack_violation + 0.5, 0.5)
-                and cand.lossless_gap <= max(best.lossless_gap * 5.0, 5e-3)
+                and cand.lossless_gap <= max(best.lossless_gap * 5.0, 1e-3)
             )
             if is_clean and cand is not None:
                 best = cand
@@ -950,7 +1062,7 @@ class GfoldSolver:
                         best_backup = bsol
                 if best_backup is not None and (
                     self._objective_cost(best_backup) < self._objective_cost(best)
-                    or (best_backup.slack_violation <= 0.5 and best_backup.lossless_gap <= 5e-3)
+                    or (best_backup.slack_violation <= 0.5 and best_backup.lossless_gap <= 1e-3)
                 ):
                     best = best_backup
 
@@ -991,6 +1103,7 @@ class GfoldPlanner:
         self._lock = threading.Lock()
         self._queue: queue.Queue[_GfoldRequest | None] = queue.Queue()
         self._pending: _GfoldRequest | None = None
+        self._solving = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._latest: GfoldSolution | None = None
@@ -1081,6 +1194,12 @@ class GfoldPlanner:
         with self._lock:
             return self._attempt_count
 
+    @property
+    def is_busy(self) -> bool:
+        """True while a solve request is queued or executing on the worker thread."""
+        with self._lock:
+            return self._pending is not None or self._solving
+
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
@@ -1093,6 +1212,8 @@ class GfoldPlanner:
                 req = self._pending
                 self._pending = None
                 prev = None if self._latest is None else self._latest.plan
+                if req is not None:
+                    self._solving = True
             if req is None:
                 continue
             hint = req.tf_hint
@@ -1117,9 +1238,11 @@ class GfoldPlanner:
                 with self._lock:
                     self._last_error = f"{type(exc).__name__}: {exc}"
                     self._attempt_count += 1
+                    self._solving = False
                 continue
             with self._lock:
                 self._latest = sol
                 self._last_error = None
                 self._solve_count += 1
                 self._attempt_count += 1
+                self._solving = False

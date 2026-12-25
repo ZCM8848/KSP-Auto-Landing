@@ -185,9 +185,12 @@ class VehicleCapabilities:
     twr_max: float
     can_hover: bool
     alpha_att_powered: float
+    alpha_att_min_powered: float
     alpha_att_coast: float
+    cmd_max_angular_rate_deg_s: float
     t_brake: float
     autopilot_smoothing_s: float
+    autopilot_attenuation_deg: float
     tau_att: float
     tau_thr: float
     cmd_tilt_margin_deg: float
@@ -250,6 +253,8 @@ class VehicleCapabilities:
                 state.available_control_surface_torque,
             )
             all_pairs = (*no_eng, state.available_engine_torque)
+            tau_cst_x = sum(_axis_torque(p, 0) for p in no_eng)
+            tau_cst_z = sum(_axis_torque(p, 2) for p in no_eng)
             tau_pow_x = max(
                 sum(_axis_torque(p, 0) for p in all_pairs),
                 float(powered_pitch_torque_nm or 0.0),
@@ -258,17 +263,45 @@ class VehicleCapabilities:
                 sum(_axis_torque(p, 2) for p in all_pairs),
                 float(powered_pitch_torque_nm or 0.0),
             )
-            tau_cst_x = sum(_axis_torque(p, 0) for p in no_eng)
-            tau_cst_z = sum(_axis_torque(p, 2) for p in no_eng)
+            tau_eng_x = max(
+                _axis_torque(state.available_engine_torque, 0),
+                max(float(powered_pitch_torque_nm or 0.0) - tau_cst_x, 0.0),
+            )
+            tau_eng_z = max(
+                _axis_torque(state.available_engine_torque, 2),
+                max(float(powered_pitch_torque_nm or 0.0) - tau_cst_z, 0.0),
+            )
+            tau_pow_min_x = tau_cst_x + propulsion.min_throttle * tau_eng_x
+            tau_pow_min_z = tau_cst_z + propulsion.min_throttle * tau_eng_z
             alpha_att_powered = min(tau_pow_x / ix, tau_pow_z / iz)
+            alpha_att_min_powered = min(tau_pow_min_x / ix, tau_pow_min_z / iz)
             alpha_att_coast = min(tau_cst_x / ix, tau_cst_z / iz)
         else:
             alpha_att_powered = 0.0
+            alpha_att_min_powered = 0.0
             alpha_att_coast = 0.0
 
-        omega_rad = math.radians(envelope.max_angular_rate_deg_s)
-        if alpha_att_powered > 0.0:
-            t_brake = omega_rad / (2.0 * alpha_att_powered)
+        # Bound commanded slew rate so rotational stopping overshoot at min_throttle
+        # stays within half of the planning tilt margin.
+        overshoot_rad = math.radians(max(0.5 * envelope.plan_tilt_margin_deg, 1.0))
+        if alpha_att_min_powered > 0.0:
+            omega_safe_deg_s = math.degrees(
+                math.sqrt(2.0 * alpha_att_min_powered * overshoot_rad)
+            )
+            cmd_max_angular_rate_deg_s = min(
+                envelope.max_angular_rate_deg_s, max(omega_safe_deg_s, 3.0)
+            )
+        else:
+            cmd_max_angular_rate_deg_s = envelope.max_angular_rate_deg_s
+
+        omega_rad = math.radians(cmd_max_angular_rate_deg_s)
+        alpha_ref = (
+            0.5 * (alpha_att_powered + alpha_att_min_powered)
+            if alpha_att_powered > 0.0
+            else 0.0
+        )
+        if alpha_ref > 0.0:
+            t_brake = omega_rad / (2.0 * alpha_ref)
             t_smooth = (
                 float(autopilot_smoothing_s)
                 if autopilot_smoothing_s is not None
@@ -288,9 +321,22 @@ class VehicleCapabilities:
         tau_thr = (propulsion.max_throttle - propulsion.min_throttle) / (
             2.0 * propulsion.max_throttle_rate
         )
+        # kRPC AutoPilot zeroes target angular velocity below half of
+        # pitch_yaw_attenuation_angle; bound it to one coast-authority settling
+        # excursion so the deadband stays inside the aerodynamic cliff.
+        autopilot_attenuation_deg = (
+            min(max(2.0 * math.degrees(alpha_att_coast * tau_att * tau_att), 0.10), 1.0)
+            if alpha_att_coast > 0.0
+            else 0.15
+        )
 
-        raw_margin = 1.15 * envelope.max_angular_rate_deg_s * max(t_brake, t_smooth)
-        max_margin = 0.22 * max(envelope.max_tilt_deg - envelope.terminal_max_tilt_deg, 0.0)
+        t_brake_worst = (
+            omega_rad / (2.0 * alpha_att_min_powered)
+            if alpha_att_min_powered > 0.0
+            else t_brake
+        )
+        raw_margin = cmd_max_angular_rate_deg_s * (t_brake_worst + t_smooth)
+        max_margin = 0.25 * max(envelope.max_tilt_deg - envelope.terminal_max_tilt_deg, 0.0)
         cmd_tilt_margin_deg = min(raw_margin, max_margin)
         cmd_max_tilt_deg = max(
             envelope.max_tilt_deg - cmd_tilt_margin_deg,
@@ -322,9 +368,12 @@ class VehicleCapabilities:
             twr_max=twr_max,
             can_hover=can_hover,
             alpha_att_powered=alpha_att_powered,
+            alpha_att_min_powered=alpha_att_min_powered,
             alpha_att_coast=alpha_att_coast,
+            cmd_max_angular_rate_deg_s=cmd_max_angular_rate_deg_s,
             t_brake=t_brake,
             autopilot_smoothing_s=t_smooth,
+            autopilot_attenuation_deg=autopilot_attenuation_deg,
             tau_att=tau_att,
             tau_thr=tau_thr,
             cmd_tilt_margin_deg=cmd_tilt_margin_deg,
@@ -551,6 +600,7 @@ class CommandGuard:
         *,
         engine_lit: bool,
         max_tilt_deg: float | None = None,
+        max_angular_rate_deg_s: float | None = None,
     ) -> GuardedCommand:
         """Filter ``(throttle, nose)`` over step *dt* (seconds)."""
         step_dt = max(float(dt), 1e-4)
@@ -558,8 +608,15 @@ class CommandGuard:
         if max_tilt_deg is not None:
             limit_deg = min(max(float(max_tilt_deg), 0.1), self._env.max_tilt_deg)
 
+        rate_deg_s = self._env.max_angular_rate_deg_s
+        if max_angular_rate_deg_s is not None:
+            rate_deg_s = min(
+                max(float(max_angular_rate_deg_s), 0.5),
+                self._env.max_angular_rate_deg_s,
+            )
+
         target_nose, tilt_clamped = _clamp_to_cone(_unit_or_up(nose), limit_deg)
-        max_angle = math.radians(self._env.max_angular_rate_deg_s) * step_dt
+        max_angle = math.radians(rate_deg_s) * step_dt
         slewed_nose, slew_limited = _slerp_limited(self._prev_nose, target_nose, max_angle)
         final_nose, post_clamped = _clamp_to_cone(slewed_nose, limit_deg)
         tilt_clamped = tilt_clamped or post_clamped

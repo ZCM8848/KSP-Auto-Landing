@@ -250,3 +250,36 @@ def test_vehicle_capabilities_across_vehicle_classes() -> None:
     assert caps_slam.twr_min > 1.0
     # Higher MOI relative to torque yields slower attitude response time.
     assert caps_slam.tau_att > caps_hover.tau_att
+
+    # High-MOI orbital booster gets a physics-bounded slew limit below envelope default.
+    orbital_state = FlightState(
+        **{
+            **hover_state.__dict__,
+            "mass": 88822.8,
+            "available_thrust": 2024572.5,
+            "max_thrust": 2024572.5,
+            "moment_of_inertia": Vector3(9.17e6, 1.78e5, 9.17e6),
+            "available_reaction_wheel_torque": TorquePair(
+                Vector3(-30000.0, -30000.0, -30000.0),
+                Vector3(30000.0, 30000.0, 30000.0),
+            ),
+            "available_engine_torque": TorquePair(
+                Vector3(-2.62e6, 0.0, -2.62e6), Vector3(2.62e6, 0.0, 2.62e6)
+            ),
+        }
+    )
+    caps_orb = VehicleCapabilities.from_state(body, orbital_state, prop, env)
+    assert 0.0 < caps_orb.alpha_att_min_powered < caps_orb.alpha_att_powered
+    assert caps_orb.cmd_max_angular_rate_deg_s < caps_hover.cmd_max_angular_rate_deg_s
+    assert caps_orb.cmd_max_angular_rate_deg_s < env.max_angular_rate_deg_s
+    assert 0.10 <= caps_orb.autopilot_attenuation_deg <= 0.20
+    assert 0.10 <= caps_hover.autopilot_attenuation_deg <= 1.0
+    assert 0.10 <= caps_slam.autopilot_attenuation_deg <= 1.0
+
+    guard = CommandGuard(prop, env)
+    guard.reset(initial_nose=(0.0, 0.0, 1.0), initial_throttle=0.0, engine_lit=False)
+    c_limited = guard.apply(
+        0.5, (1.0, 0.0, 0.0), dt=0.5, engine_lit=True, max_angular_rate_deg_s=4.0
+    )
+    assert c_limited.slew_limited
+    assert c_limited.tilt_deg == pytest.approx(2.0, abs=1e-6)
