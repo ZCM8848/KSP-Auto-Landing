@@ -1,4 +1,4 @@
-"""Live VTVL Grasshopper hop demo driven by G-FOLD MPC and CommandGuard.
+"""Live VTVL Grasshopper hop demo driven by OpenSCvx PDG MPC and CommandGuard.
 
 Connects to a running KSP + kRPC server through :class:`recovery.ConnectionManager`,
 arms the active engine(s) safely at zero throttle, and executes a complete
@@ -117,7 +117,7 @@ class _AsyncDebugDrawer:
                 if plan_pts is not None and len(plan_pts) >= 2:
                     self._debug.trajectory(
                         plan_pts,
-                        name="gfold_plan",
+                        name="pdg_plan",
                         frame_name="target",
                         color=(0.0, 1.0, 0.3),
                         thickness=0.35,
@@ -662,10 +662,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             # Give the background ascent solver a brief head start before liftoff.
             deadline = time.monotonic() + 1.0
-            while (
-                mission._ascent.latest_plan() is None  # noqa: SLF001
-                and time.monotonic() < deadline
-            ):
+            while mission.latest_ascent_plan() is None and time.monotonic() < deadline:
                 time.sleep(0.01)
 
             pad_z = float(mission.landing_target.position[2])

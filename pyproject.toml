@@ -16,6 +16,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest", "ruff", "mypy"]
+scvx = ["openscvx>=0.5.3.dev60,<1"]
 tofnet = ["onnxruntime"]
 docs = ["mkdocs", "mkdocs-material", "mkdocstrings[python]"]
 

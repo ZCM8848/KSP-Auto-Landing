@@ -27,6 +27,7 @@ from typing import Protocol
 import numpy as np
 
 from ..types import FlightState
+from .constraints import clamp_to_cone
 from .plan import Plan
 from .scvx import AttitudeModel, EngineModel
 
@@ -116,23 +117,10 @@ def _as_tuple(vector: np.ndarray) -> tuple[float, float, float]:
 
 def _clamp_to_cone(direction: np.ndarray, min_z: float) -> np.ndarray:
     """Return *direction* projected into the upward cone ``z >= min_z``."""
-    min_z = min(max(float(min_z), -1.0), 1.0)
-    unit = _unit(np.asarray(direction, dtype=float))
-    if float(unit[2]) >= min_z:
-        return unit
-    horizontal = np.array([unit[0], unit[1]], dtype=float)
-    horizontal_norm = float(np.linalg.norm(horizontal))
-    if horizontal_norm < 1e-9:
-        return np.array([0.0, 0.0, 1.0], dtype=float)
-    horizontal_target = math.sqrt(max(1.0 - min_z * min_z, 0.0))
-    return np.array(
-        [
-            horizontal[0] / horizontal_norm * horizontal_target,
-            horizontal[1] / horizontal_norm * horizontal_target,
-            min_z,
-        ],
-        dtype=float,
-    )
+    clamped_z = min(max(float(min_z), -1.0), 1.0)
+    max_tilt_deg = math.degrees(math.acos(clamped_z))
+    unit, _ = clamp_to_cone(np.asarray(direction, dtype=float), max_tilt_deg)
+    return unit
 
 
 def plan_thrust(

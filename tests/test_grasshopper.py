@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 import math
-import time
 from dataclasses import dataclass
 
 import numpy as np
 import pytest
 
-pytest.importorskip("cvxpy")
+pytest.importorskip("openscvx")
 
 from recovery.guidance import (  # noqa: E402
     FlightEnvelope,
-    GfoldPlanner,
     GrasshopperConfig,
     GrasshopperMission,
     HopMode,
@@ -320,15 +318,8 @@ def _run_closed_loop(
             )
         return veh
 
-    def wait_idle(planner: GfoldPlanner, timeout: float = 5.0) -> None:
-        deadline = time.monotonic() + timeout
-        while planner.is_busy and time.monotonic() < deadline:
-            time.sleep(0.002)
-
     try:
-        assert mission._ascent is not None  # noqa: SLF001
-        assert mission._descent is not None  # noqa: SLF001
-        wait_idle(mission._ascent)  # noqa: SLF001
+        mission.wait_planners_idle()
 
         for _tick in range(int(max_sim_s / dt)):
             cur_veh = _active_veh()
@@ -336,8 +327,7 @@ def _run_closed_loop(
                 cur_veh, ut, pos, vel, mass, nose, throttle, surface_altitude=_radar_alt(pos)
             )
             cmd = mission.step(state, dt=dt)
-            wait_idle(mission._ascent)  # noqa: SLF001
-            wait_idle(mission._descent)  # noqa: SLF001
+            mission.wait_planners_idle()
             if cmd.center_engine_only and not center_only:
                 center_only = True
                 used_center_engine = True
@@ -565,7 +555,7 @@ def test_point_to_point_lz3_10km_coast_relight() -> None:
 
 def test_coast_holds_retrograde_and_triggers_attitude_divergence_relight() -> None:
     """High-altitude descending coast holds retrograde and relights on divergence."""
-    from recovery.guidance.gfold import GfoldSolution
+    from recovery.guidance.pdg import PdgSolution
     from recovery.guidance.plan import Plan
 
     cfg = GrasshopperConfig(
@@ -579,7 +569,7 @@ def test_coast_holds_retrograde_and_triggers_attitude_divergence_relight() -> No
     mission = GrasshopperMission(VTVL_GRIDFIN.body, VTVL_GRIDFIN.drag, config=cfg)
 
     class _StubDescent:
-        def __init__(self, sol: GfoldSolution) -> None:
+        def __init__(self, sol: PdgSolution) -> None:
             self._sol = sol
             self.last_error: str | None = None
 
@@ -598,7 +588,7 @@ def test_coast_holds_retrograde_and_triggers_attitude_divergence_relight() -> No
         def latest_plan(self) -> Plan | None:
             return self._sol.plan
 
-        def latest_solution(self) -> GfoldSolution | None:
+        def latest_solution(self) -> PdgSolution | None:
             return self._sol
 
     tilt_rad = math.radians(12.0)
@@ -620,11 +610,10 @@ def test_coast_holds_retrograde_and_triggers_attitude_divergence_relight() -> No
         ),
         masses=np.array([22000.0, 21900.0], dtype=float),
     )
-    stub_sol = GfoldSolution(
+    stub_sol = PdgSolution(
         plan=plan,
         tf=40.0,
         fuel_used=500.0,
-        lossless_gap=0.0,
         solve_time_ms=10.0,
         solver_name="STUB",
         slack_violation=0.0,
@@ -697,7 +686,7 @@ def test_coast_holds_retrograde_and_triggers_attitude_divergence_relight() -> No
 
 def test_powered_descent_braking_floor_and_terminal_upward_abort() -> None:
     """Braking floor overrides low-throttle plans; upward escape aborts terminal."""
-    from recovery.guidance.gfold import GfoldSolution
+    from recovery.guidance.pdg import PdgSolution
     from recovery.guidance.plan import Plan
 
     cfg = GrasshopperConfig(
@@ -711,7 +700,7 @@ def test_powered_descent_braking_floor_and_terminal_upward_abort() -> None:
     mission = GrasshopperMission(VTVL_GRIDFIN.body, VTVL_GRIDFIN.drag, config=cfg)
 
     class _StubPlanner:
-        def __init__(self, sol: GfoldSolution) -> None:
+        def __init__(self, sol: PdgSolution) -> None:
             self._sol = sol
             self.last_error: str | None = None
 
@@ -730,7 +719,7 @@ def test_powered_descent_braking_floor_and_terminal_upward_abort() -> None:
         def latest_plan(self) -> Plan | None:
             return self._sol.plan
 
-        def latest_solution(self) -> GfoldSolution | None:
+        def latest_solution(self) -> PdgSolution | None:
             return self._sol
 
     low_thrust = 0.50 * VTVL_GRIDFIN.avail_thrust
@@ -743,11 +732,10 @@ def test_powered_descent_braking_floor_and_terminal_upward_abort() -> None:
         masses=np.array([20500.0, 18500.0], dtype=float),
     )
     stub = _StubPlanner(
-        GfoldSolution(
+        PdgSolution(
             plan=plan,
             tf=20.0,
             fuel_used=2000.0,
-            lossless_gap=0.0,
             solve_time_ms=5.0,
             solver_name="STUB",
             slack_violation=0.0,
@@ -864,8 +852,8 @@ def test_orbital_booster_heavy_no_premature_center_cutoff() -> None:
 
 def test_orbital_booster_high_q_prograde_and_descent_funnel_cap() -> None:
     """Verify physics-derived entry tilt, high-q prograde hold, and descent funnel cap."""
-    from recovery.guidance.gfold import GfoldSolution
     from recovery.guidance.grasshopper import _derive_mission_params
+    from recovery.guidance.pdg import PdgSolution
     from recovery.guidance.plan import Plan
 
     env = FlightEnvelope(max_tilt_deg=15.0, terminal_max_tilt_deg=2.0)
@@ -947,7 +935,7 @@ def test_orbital_booster_high_q_prograde_and_descent_funnel_cap() -> None:
     assert math.isclose(agile_derived.terminal_entry_tilt_deg, 5.0, abs_tol=1e-6)
 
     class _StubPlanner:
-        def __init__(self, sol: GfoldSolution) -> None:
+        def __init__(self, sol: PdgSolution) -> None:
             self._sol = sol
             self.last_error: str | None = None
 
@@ -966,7 +954,7 @@ def test_orbital_booster_high_q_prograde_and_descent_funnel_cap() -> None:
         def latest_plan(self) -> Plan | None:
             return self._sol.plan
 
-        def latest_solution(self) -> GfoldSolution | None:
+        def latest_solution(self) -> PdgSolution | None:
             return self._sol
 
     pad_z = NEW_SHEPARD_VTVL.pad_z
@@ -985,11 +973,10 @@ def test_orbital_booster_high_q_prograde_and_descent_funnel_cap() -> None:
         masses=np.array([75000.0, 72000.0], dtype=float),
     )
     stub = _StubPlanner(
-        GfoldSolution(
+        PdgSolution(
             plan=dummy_plan,
             tf=10.0,
             fuel_used=3000.0,
-            lossless_gap=0.0,
             solve_time_ms=5.0,
             solver_name="STUB",
             slack_violation=0.0,

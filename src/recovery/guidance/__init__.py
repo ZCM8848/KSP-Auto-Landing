@@ -8,6 +8,7 @@ from .constraints import (
     PropulsionConstraints,
     VehicleCapabilities,
     allocate_accel,
+    clamp_to_cone,
     tilt_angle_deg,
 )
 from .control import (
@@ -26,7 +27,6 @@ from .control import (
 )
 from .controlled import ControlledPredictor, ImpactResult, Trajectory
 from .correction import Correction, TerminalCorrector
-from .gfold import GfoldConfig, GfoldPlanner, GfoldSolution, GfoldSolver
 from .grasshopper import (
     DerivedMissionParams,
     GrasshopperConfig,
@@ -39,6 +39,7 @@ from .grasshopper import (
     predict_ballistic_apogee,
     propagate_ballistic_for,
 )
+from .pdg import PdgConfig, PdgPlanner, PdgPlannerProtocol, PdgSolution, PdgSolver
 from .plan import GuidanceCommand, Plan, PlanExecutor, TerminalTarget, plan_to_virtual_control
 from .scvx import (
     AttitudeModel,
@@ -60,6 +61,7 @@ from .tracking import (
     plan_is_usable,
     plan_thrust,
 )
+from .vtvl_controllers import DisturbanceObserver
 
 __all__ = [
     "AttitudeModel",
@@ -71,13 +73,10 @@ __all__ = [
     "Correction",
     "DerivedMissionParams",
     "DescentProblem",
+    "DisturbanceObserver",
     "EngineModel",
     "FixedNose",
     "FlightEnvelope",
-    "GfoldConfig",
-    "GfoldPlanner",
-    "GfoldSolution",
-    "GfoldSolver",
     "GrasshopperConfig",
     "GrasshopperMission",
     "GuardedCommand",
@@ -90,6 +89,11 @@ __all__ = [
     "LiftTableModel",
     "MissionCommand",
     "NoseRule",
+    "PdgConfig",
+    "PdgPlanner",
+    "PdgPlannerProtocol",
+    "PdgSolution",
+    "PdgSolver",
     "Plan",
     "PlanExecutor",
     "PlanThrust",
@@ -119,6 +123,7 @@ __all__ = [
     "allocate_accel",
     "build_descent_problem",
     "build_six_dof_problem",
+    "clamp_to_cone",
     "features_of",
     "plan_is_usable",
     "plan_thrust",

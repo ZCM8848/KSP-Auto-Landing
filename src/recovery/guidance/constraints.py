@@ -2,7 +2,7 @@
 
 This module is pure (NumPy + stdlib only, zero kRPC imports).  It defines the
 single source of truth for real-world VTVL constraints shared across trajectory
-planners (:mod:`recovery.guidance.gfold`, :mod:`recovery.guidance.scvx`),
+planners (:mod:`recovery.guidance.pdg`, :mod:`recovery.guidance.scvx`),
 trackers, terminal touchdown laws, and the per-tick command guard:
 
 * :class:`PropulsionConstraints` — throttle floor/ceiling, turbopump slew rate,
@@ -420,7 +420,7 @@ def _unit_or_up(vector: Sequence[float] | np.ndarray) -> np.ndarray:
     return arr / norm
 
 
-def _clamp_to_cone(direction: np.ndarray, max_tilt_deg: float) -> tuple[np.ndarray, bool]:
+def clamp_to_cone(direction: np.ndarray, max_tilt_deg: float) -> tuple[np.ndarray, bool]:
     """Project unit *direction* into the upward cone ``tilt <= max_tilt_deg``."""
     unit = _unit_or_up(direction)
     min_z = math.cos(math.radians(max_tilt_deg))
@@ -436,6 +436,9 @@ def _clamp_to_cone(direction: np.ndarray, max_tilt_deg: float) -> tuple[np.ndarr
         dtype=float,
     )
     return _unit_or_up(clamped), True
+
+
+_clamp_to_cone = clamp_to_cone
 
 
 def _slerp_limited(
@@ -570,6 +573,21 @@ class CommandGuard:
     @property
     def envelope(self) -> FlightEnvelope:
         return self._env
+
+    @property
+    def prev_throttle(self) -> float:
+        """Last emitted throttle fraction (0.0 when previously unlit)."""
+        return self._prev_throttle
+
+    @property
+    def prev_nose(self) -> np.ndarray:
+        """Copy of the last emitted unit nose direction."""
+        return self._prev_nose.copy()
+
+    @property
+    def prev_lit(self) -> bool:
+        """Whether the engine was lit on the previous tick."""
+        return self._prev_lit
 
     def reset(
         self,

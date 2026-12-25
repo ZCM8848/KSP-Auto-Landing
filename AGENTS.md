@@ -6,7 +6,7 @@ KSP booster-recovery framework (`ksp-auto-landing`). Python **>= 3.12**, `src/` 
 
 ```powershell
 pip install -e .              # editable install (one-time setup; makes `recovery` importable everywhere)
-pip install -e OpenSCvx       # optional SCvx planner backend (submodule at OpenSCvx/)
+pip install -e ".[scvx]"      # optional OpenSCvx PDG / SCvx planner backend (openscvx)
 python -m pytest              # unit tests — no KSP needed (fake kRPC client)
 python -m pytest -m live      # live integration — needs KSP + kRPC server running
 ruff check .                  # lint
@@ -24,7 +24,7 @@ mkdocs serve                 # live-reload docs server (http://127.0.0.1:8000)
 
 - `src/recovery/ksp/` is the **only** place that imports `krpc`. All KSP I/O goes through this layer (`ConnectionManager`, `VesselHandle`, `VesselControls`) plus `ksp/sampling.py` — the sole producer of the pure-data specs that guidance consumes. Guidance/data must stay KSP-free.
 - `src/recovery/types.py` — shared value types (`FlightState`, `Vector3`, `Quaternion`, `Situation`). `src/recovery/specs.py` — pure-data sampling specs (`BodySpec`, `DragSpec`).
-- `src/recovery/guidance/` — trajectory predictor (`ControlledPredictor`, numba RK4; the sole integrator — ballistic = coast segment), aero models (`LiftDragModel` linearised / drag-only, `LiftTableModel` nonlinear tables), TOF-Net (`TofPredictor`, `features_of`), immutable `Plan` + `PlanExecutor`, cubic `PolynomialTerminalGuidance`, predictor-in-the-loop `TerminalCorrector`, and the asynchronous OpenSCvx descent planner (3-DOF and 6-DOF quaternion+torque builders, `ScvxSolveService` for multiple boosters, `ScvxPlanner` single-vessel wrapper; lazy `openscvx` import). Pure — imports only `types`/`specs`, never `ksp`.
+- `src/recovery/guidance/` — trajectory predictor (`ControlledPredictor`, numba RK4; the sole integrator — ballistic = coast segment), Numba ballistic helpers (`ballistics.py`), aero models (`LiftDragModel` linearised / drag-only, `LiftTableModel` nonlinear tables), TOF-Net (`TofPredictor`, `features_of`), immutable `Plan` + `PlanExecutor`, cubic `PolynomialTerminalGuidance`, predictor-in-the-loop `TerminalCorrector`, unified TWR-normalized OpenSCvx 3-DOF PDG (`pdg.py`: `PdgSolver`, `PdgPlanner`, `PdgPlannerProtocol`), modular VTVL hop stack (`vtvl_controllers.py`, `mission_params.py`, `grasshopper.py`), and the asynchronous OpenSCvx descent planner (`scvx.py`: 3-DOF and 6-DOF quaternion+torque builders, `ScvxSolveService` for multiple boosters, `ScvxPlanner` single-vessel wrapper; lazy `openscvx` import). Pure — imports only `types`/`specs`, never `ksp`.
 - Attitude control is done via the kRPC server-side `AutoPilot` through `VesselControls.apply(target_direction=..., up=..., roll_angle=...)`; there is no client-side attitude controller. Raw stick inputs (`roll`/`yaw`/`pitch` on `VesselControls.apply`) remain available for external control loops but are not used by the demo scripts.
 - `src/recovery/data/targets.py` — frozen `LandingSite` coordinates (STOCK and JNSQ).
 - `main.py` and `scripts/*.py` are live demo/diagnostic entrypoints, not library code.
