@@ -18,7 +18,6 @@ dependencies = [
 dev = ["pytest", "ruff", "mypy"]
 scvx = ["openscvx>=0.5.3.dev60,<1"]
 tofnet = ["onnxruntime"]
-docs = ["mkdocs", "mkdocs-material", "mkdocstrings[python]"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -43,6 +42,7 @@ select = ["E", "F", "W", "I", "UP", "B"]
 
 [tool.mypy]
 python_version = "3.12"
+files = ["src", "tests"]
 strict = true
 
 [[tool.mypy.overrides]]

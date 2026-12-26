@@ -3,21 +3,19 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.venv/
+venv/
 build/
 dist/
 .eggs/
 src/*.egg-info/
-site/
 .vscode/
 .idea/
-/KSP-Auto-Landing-main
-/old
-/old_KSP-Auto-Landing-main
+.DS_Store
 
 # runtime telemetry / debug artifacts
 *.log
 *.csv
 
-zem_boosterback_frequency_report.md
+# local notes
 TOF-Net设计方案.md
-session-ses_ff55.md

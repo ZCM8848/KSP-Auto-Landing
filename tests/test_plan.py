@@ -213,7 +213,9 @@ def test_plan_to_virtual_control_segments() -> None:
     assert isinstance(second.nose, FixedNose)
     assert second.nose.direction == (0.0, 0.0, 1.0)
     assert second.trigger is not None and second.trigger.value == pytest.approx(1.0)
+    assert isinstance(third.throttle, ConstantThrottle)
     assert third.throttle.throttle == pytest.approx(0.5)
+    assert isinstance(coast.throttle, ConstantThrottle)
     assert coast.throttle.throttle == pytest.approx(0.0)
     assert coast.trigger is not None and coast.trigger.value == pytest.approx(2.0)
 

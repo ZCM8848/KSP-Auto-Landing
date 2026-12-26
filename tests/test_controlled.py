@@ -26,6 +26,7 @@ from recovery.guidance import (
     VirtualControl,
 )
 from recovery.specs import BodySpec
+from recovery.types import Vector3
 from tests.scipy_controlled import ScipyControlledPredictor
 
 MU = 3.5316e12
@@ -37,10 +38,10 @@ CENTER = (0.0, 0.0, -R)
 
 
 def _density(h: float) -> float:
-    return 1.225 * np.exp(-max(h, 0.0) / 8500.0)
+    return float(1.225 * np.exp(-max(h, 0.0) / 8500.0))
 
 
-def _density_table():
+def _density_table() -> tuple[np.ndarray, np.ndarray]:
     alts = np.linspace(0.0, 80000.0, 400)
     vals = 1.225 * np.exp(-alts / 8500.0)
     return alts, vals
@@ -182,7 +183,7 @@ def test_union_rules_construct_and_predict(body: BodySpec, lift_model: LiftDragM
     pos = (15000.0, 0.0, 50000.0)
     vel = (150.0, 0.0, -500.0)
     for nose in (RetrogradeNose(), UpNose(), TowardTargetNose(),
-                 FixedNose((0.0, 0.0, 1.0))):
+                 FixedNose(Vector3(0.0, 0.0, 1.0))):
         tr = controlled.predict(pos, vel, M0,
                                 VirtualControl((ControlSegment.coast(nose=nose),), M0))
         assert tr.impact is not None

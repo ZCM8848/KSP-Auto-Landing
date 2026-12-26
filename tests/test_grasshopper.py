@@ -374,7 +374,7 @@ def _run_closed_loop(
                     spd = float(np.linalg.norm(v))
                     drag_a = -0.5 * rho * veh.drag.cd_area * spd * v / m
                 thr_a = (th * avail_t / m) * ns
-                return g + rot + drag_a + thr_a
+                return np.asarray(g + rot + drag_a + thr_a, dtype=float)
 
             a1 = accel(pos, vel, mass)
             p2, v2 = pos + 0.5 * dt * vel, vel + 0.5 * dt * a1

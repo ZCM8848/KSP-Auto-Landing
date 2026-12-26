@@ -6,11 +6,14 @@ without compiling a JAX problem; the real solver is covered by
 """
 
 import time
+from collections.abc import Callable
+from typing import cast
 
 import numpy as np
 import pytest
 
 from recovery.guidance import (
+    DescentProblem,
     EngineModel,
     Plan,
     ScvxConfig,
@@ -41,7 +44,7 @@ class FakeDescent:
         self.bias = np.asarray(bias, dtype=float)
 
     def set_initial(
-        self, state: FlightState, *, previous: Plan | None = None, tf_hint=None
+        self, state: FlightState, *, previous: Plan | None = None, tf_hint: float | None = None
     ) -> None:
         self.initial_z = float(state.position.z)
         self.previous = previous
@@ -97,7 +100,11 @@ def _state(*, ut: float, z: float) -> FlightState:
     )
 
 
-def _wait_for(predicate, timeout: float = 5.0) -> None:
+def _fake_problem(config: ScvxConfig) -> DescentProblem:
+    return cast(DescentProblem, FakeDescent(config))
+
+
+def _wait_for(predicate: Callable[[], bool], timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -109,8 +116,8 @@ def _wait_for(predicate, timeout: float = 5.0) -> None:
 def test_service_keeps_boosters_isolated() -> None:
     """Each booster gets its own plan and refresh updates stay separate."""
     config = ScvxConfig(max_iters_per_refresh=2)
-    first = FakeDescent(config)
-    second = FakeDescent(config)
+    first = _fake_problem(config)
+    second = _fake_problem(config)
     service = ScvxSolveService(workers=1)
     service.register("a", first, config=config)
     service.register("b", second, config=config)
@@ -157,9 +164,9 @@ def test_service_reports_stats_and_errors() -> None:
     """Stats expose iterations/age and unknown ids are rejected."""
     config = ScvxConfig(max_iters_per_refresh=3)
     service = ScvxSolveService(workers=1)
-    service.register("a", FakeDescent(config), config=config)
+    service.register("a", _fake_problem(config), config=config)
     with pytest.raises(ValueError, match="already registered"):
-        service.register("a", FakeDescent(config), config=config)
+        service.register("a", _fake_problem(config), config=config)
     state = _state(ut=0.0, z=10.0)
     with pytest.raises(RuntimeError, match="initialize"):
         service.refresh("a", state, engine=EngineModel.from_state(state))
@@ -173,12 +180,12 @@ def test_service_reports_stats_and_errors() -> None:
     with pytest.raises(KeyError):
         service.stats("missing")
     with pytest.raises(RuntimeError, match="after initialize"):
-        service.register("b", FakeDescent(config), config=config)
+        service.register("b", _fake_problem(config), config=config)
 
 
 def test_service_rejects_mixed_float_dtype() -> None:
     """The process-wide JAX dtype must be uniform across problems."""
     service = ScvxSolveService(workers=1)
-    service.register("a", FakeDescent(ScvxConfig(float_dtype="float64")))
+    service.register("a", _fake_problem(ScvxConfig(float_dtype="float64")))
     with pytest.raises(ValueError, match="float_dtype"):
-        service.register("b", FakeDescent(ScvxConfig(float_dtype="float32")))
+        service.register("b", _fake_problem(ScvxConfig(float_dtype="float32")))

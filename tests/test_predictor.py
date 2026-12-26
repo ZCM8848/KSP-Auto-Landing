@@ -11,6 +11,7 @@ analytic geometry, the sampling -> model path, and numba kernel boundaries.
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -19,6 +20,7 @@ import pytest
 from recovery.guidance import (
     ControlledPredictor,
     ControlSegment,
+    ImpactResult,
     LiftDragModel,
     RetrogradeNose,
     VirtualControl,
@@ -60,7 +62,7 @@ def _impact(
     mass: float = M0,
     dt: float | None = None,
     t_max: float | None = None,
-):
+) -> ImpactResult | None:
     tr = predictor.predict(pos, vel, mass, _coast(), dt=dt, t_max=t_max)
     return tr.impact
 
@@ -159,7 +161,7 @@ def test_predict_from_snapshot(predictor: ControlledPredictor) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _drag_aero(cd0_area: float, density_fn) -> LiftDragModel:
+def _drag_aero(cd0_area: float, density_fn: Callable[[float], float]) -> LiftDragModel:
     return LiftDragModel(cd0_area=cd0_area, cl_area=0.0, k_ind=0.0, clamp_aoa=1.0,
                          density_fn=density_fn, body_center=CENTER, sea_level_radius=R)
 

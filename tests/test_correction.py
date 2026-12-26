@@ -5,6 +5,7 @@ import numpy as np
 from recovery.guidance import (
     ControlledPredictor,
     ControlSegment,
+    ImpactResult,
     LiftDragModel,
     Plan,
     RetrogradeNose,
@@ -67,7 +68,7 @@ def _state() -> FlightState:
 
 def _ballistic_plan(
     predictor: ControlledPredictor, state: FlightState
-) -> tuple[Plan, object, np.ndarray]:
+) -> tuple[Plan, ImpactResult, np.ndarray]:
     control = VirtualControl((ControlSegment.coast(nose=RetrogradeNose()),), dry_mass=2000.0)
     trajectory = predictor.predict_from(state, control)
     assert trajectory.impact is not None
@@ -90,7 +91,7 @@ def test_correction_is_zero_when_plant_matches_plan() -> None:
     correction = TerminalCorrector(predictor).estimate(
         plan,
         state,
-        target=TerminalTarget(tuple(impact.position), tuple(final_velocity)),
+        target=TerminalTarget(impact.position, tuple(final_velocity)),
         max_thrust=state.available_thrust,
         isp=state.specific_impulse,
         dry_mass=state.dry_mass,
@@ -111,7 +112,7 @@ def test_correction_detects_unmodelled_drag() -> None:
     correction = TerminalCorrector(drag_predictor).estimate(
         plan,
         state,
-        target=TerminalTarget(tuple(impact.position), tuple(final_velocity)),
+        target=TerminalTarget(impact.position, tuple(final_velocity)),
         max_thrust=state.available_thrust,
         isp=state.specific_impulse,
         dry_mass=state.dry_mass,
@@ -141,7 +142,7 @@ def test_correction_clips_plan_peak_thrust() -> None:
     correction = TerminalCorrector(predictor).estimate(
         plan,
         state,
-        target=TerminalTarget(tuple(impact.position), tuple(final_velocity)),
+        target=TerminalTarget(impact.position, tuple(final_velocity)),
         max_thrust=100000.0,
         isp=state.specific_impulse,
         dry_mass=state.dry_mass,
