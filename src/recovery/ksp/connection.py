@@ -182,6 +182,46 @@ class KspConnection:
                     self._target_frame, backing_frame, transform
                 )
 
+    def retarget(self, *, lon: float, lat: float) -> Any:
+        """Replace the landing-site reference frame at runtime (before or after ``start()``).
+
+        Re-creates the target frame, refreshes its direction-transform alias on
+        ``body.reference_frame``, and—when already started—restarts telemetry on
+        the new frame so readers never mix old- and new-frame coordinates.
+        """
+        with self._lifecycle_lock:
+            if self._closed:
+                raise InvalidState("connection is closed")
+            body = self.vessel.orbit.body
+            target_frame = create_target_reference_frame(
+                self._client.space_center, body, lon, lat
+            )
+            if self._controls is not None:
+                backing_frame = body.reference_frame
+                transform = sample_direction_transform(
+                    self._client.space_center, target_frame, backing_frame
+                )
+                self._controls.register_frame_alias(
+                    target_frame, backing_frame, transform
+                )
+                self._controls.clear_cache()
+            self._target_frame = target_frame
+            if self._started:
+                old_telemetry = self._telemetry
+                self._telemetry = None
+                if old_telemetry is not None:
+                    old_telemetry.stop()
+                self._snapshot_frame = target_frame
+                new_telemetry = Telemetry(
+                    client=self._client,
+                    vessel=self._vessel,
+                    frame=self._snapshot_frame,
+                    telemetry_hz=self._telemetry_hz,
+                )
+                new_telemetry.start()
+                self._telemetry = new_telemetry
+            return target_frame
+
     def start(self) -> None:
         """Register kRPC streams and launch the telemetry background thread.
         Idempotent.

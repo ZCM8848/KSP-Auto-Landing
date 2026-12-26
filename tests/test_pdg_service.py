@@ -248,3 +248,181 @@ def test_service_and_planner_warmup() -> None:
     plain_p = _FakeSolver()
     with PdgPlanner(plain_p) as planner_plain:
         planner_plain.warmup()
+
+
+def test_service_slot_planner_isolates_stop_across_boosters() -> None:
+    solver_a = _FakeSolver()
+    solver_b = _FakeSolver()
+    target = TerminalTarget((0.0, 0.0, 0.0))
+
+    with PdgSolveService(workers=1) as svc:
+        svc.register("a", solver_a)
+        svc.register("b", solver_b)
+        pa = svc.planner("a")
+        pb = svc.planner("b")
+
+        pa.refresh(_state(ut=10.0), target=target)
+        pb.refresh(_state(ut=20.0), target=target)
+        assert svc.wait_idle(timeout=3.0)
+        assert pa.latest_plan() is not None
+        assert pb.latest_plan() is not None
+
+        # Stopping slot planner 'a' resets only 'a'; 'b' and shared service keep running.
+        pa.stop()
+        assert pa.latest_plan() is None
+        pb_plan = pb.latest_plan()
+        assert pb_plan is not None and pb_plan.t0_ut == pytest.approx(20.0)
+
+        pb.refresh(_state(ut=30.0), target=target)
+        assert pb.wait_idle(timeout=3.0)
+        pb_plan2 = pb.latest_plan()
+        assert pb_plan2 is not None and pb_plan2.t0_ut == pytest.approx(30.0)
+
+
+def test_service_register_replace_invalidates_inflight_solve() -> None:
+    solver1 = _FakeSolver()
+    solver1.release = threading.Event()
+    solver2 = _FakeSolver()
+    target = TerminalTarget((0.0, 0.0, 0.0))
+
+    with PdgSolveService(workers=1) as svc:
+        svc.register("b", solver1)
+        svc.refresh("b", _state(ut=10.0), target=target)
+        assert solver1.entered.wait(timeout=2.0)
+
+        # Replace slot while solver1 is in flight; stale result must be discarded.
+        svc.register("b", solver2, replace=True)
+        solver1.release.set()
+        assert svc.wait_idle(timeout=3.0)
+        assert svc.latest_plan("b") is None
+        assert svc.stats("b").solve_count == 0
+
+        # Subsequent refresh executes on the replacement solver.
+        svc.refresh("b", _state(ut=42.0), target=target)
+        assert svc.wait_idle(timeout=3.0)
+        plan = svc.latest_plan("b")
+        assert plan is not None and plan.t0_ut == pytest.approx(42.0)
+        assert len(solver2.calls) == 1
+
+
+def test_service_priority_scheduling_serves_urgent_first() -> None:
+    order: list[str] = []
+    order_lock = threading.Lock()
+    gate = threading.Event()
+    entered_blocker = threading.Event()
+
+    class _OrderedSolver(_FakeSolver):
+        def __init__(self, tag: str, *, block: bool = False) -> None:
+            super().__init__()
+            self._tag = tag
+            self._block = block
+
+        def solve(
+            self,
+            state: FlightState,
+            *,
+            target: TerminalTarget,
+            available_thrust: float | None = None,
+            isp: float | None = None,
+            dry_mass: float | None = None,
+            tf_hint: float | None = None,
+            accel_bias: np.ndarray | None = None,
+            previous: Plan | None = None,
+            max_iters: int | None = None,
+        ) -> PdgSolution:
+            if self._block:
+                entered_blocker.set()
+                gate.wait(timeout=3.0)
+            with order_lock:
+                order.append(self._tag)
+            return super().solve(
+                state,
+                target=target,
+                available_thrust=available_thrust,
+                isp=isp,
+                dry_mass=dry_mass,
+                tf_hint=tf_hint,
+                accel_bias=accel_bias,
+                previous=previous,
+                max_iters=max_iters,
+            )
+
+    target = TerminalTarget((0.0, 0.0, 0.0))
+    with PdgSolveService(workers=1) as svc:
+        svc.register("blocker", _OrderedSolver("blocker", block=True))
+        svc.register("low", _OrderedSolver("low"))
+        svc.register("mid", _OrderedSolver("mid"))
+        svc.register("urgent", _OrderedSolver("urgent"))
+
+        svc.refresh("blocker", _state(ut=1.0), target=target, priority=0.0)
+        assert entered_blocker.wait(timeout=2.0)
+
+        svc.refresh("low", _state(ut=2.0), target=target, priority=50.0)
+        svc.refresh("mid", _state(ut=3.0), target=target, priority=15.0)
+        svc.refresh("urgent", _state(ut=4.0), target=target, priority=2.0)
+        gate.set()
+        assert svc.wait_idle(timeout=3.0)
+
+    assert order == ["blocker", "urgent", "mid", "low"]
+
+
+def test_service_priority_update_preempts_earlier_lower_priority() -> None:
+    order: list[str] = []
+    gate = threading.Event()
+    entered_blocker = threading.Event()
+
+    class _OrderedSolver(_FakeSolver):
+        def __init__(self, tag: str, *, block: bool = False) -> None:
+            super().__init__()
+            self._tag = tag
+            self._block = block
+
+        def solve(
+            self,
+            state: FlightState,
+            *,
+            target: TerminalTarget,
+            available_thrust: float | None = None,
+            isp: float | None = None,
+            dry_mass: float | None = None,
+            tf_hint: float | None = None,
+            accel_bias: np.ndarray | None = None,
+            previous: Plan | None = None,
+            max_iters: int | None = None,
+        ) -> PdgSolution:
+            if self._block:
+                entered_blocker.set()
+                gate.wait(timeout=3.0)
+            order.append(f"{self._tag}:{state.ut:.0f}")
+            return super().solve(
+                state,
+                target=target,
+                available_thrust=available_thrust,
+                isp=isp,
+                dry_mass=dry_mass,
+                tf_hint=tf_hint,
+                accel_bias=accel_bias,
+                previous=previous,
+                max_iters=max_iters,
+            )
+
+    target = TerminalTarget((0.0, 0.0, 0.0))
+    with PdgSolveService(workers=1) as svc:
+        svc.register("blocker", _OrderedSolver("blocker", block=True))
+        svc.register("a", _OrderedSolver("a"))
+        svc.register("b", _OrderedSolver("b"))
+
+        svc.refresh("blocker", _state(ut=1.0), target=target, priority=0.0)
+        assert entered_blocker.wait(timeout=2.0)
+
+        # 'a' initially queued with low urgency, 'b' with medium urgency.
+        svc.refresh("a", _state(ut=10.0), target=target, priority=40.0)
+        svc.refresh("b", _state(ut=20.0), target=target, priority=10.0)
+        # Updating 'a' with higher urgency preempts 'b' and coalesces 'a'.
+        svc.refresh("a", _state(ut=30.0), target=target, priority=1.0)
+        gate.set()
+        assert svc.wait_idle(timeout=3.0)
+
+    assert order == ["blocker:1", "a:30", "b:20"]
+
+

@@ -128,7 +128,8 @@ def evaluate_coast_relight(
     )
     t_prealign = max(
         3.0 * caps.tau_att,
-        math.radians(plan_max_tilt_deg) / math.radians(caps.cmd_max_angular_rate_deg_s)
+        math.radians(plan_max_tilt_deg)
+        / math.radians(max(caps.coast_max_angular_rate_deg_s, 1.0))
         + 2.0 * caps.tau_att,
     )
     if float(vel[2]) >= 0.0 or h_agl <= h_gate:

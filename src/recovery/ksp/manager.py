@@ -122,6 +122,74 @@ class ConnectionManager:
             self._boosters[booster_id] = handle
         return handle
 
+    def attach_booster(
+        self,
+        booster_id: str,
+        vessel_name: str,
+        *,
+        control_hz: float = 50.0,
+        telemetry_hz: float | None = None,
+        target_lon: float | None = None,
+        target_lat: float | None = None,
+        start: bool | None = None,
+    ) -> VesselHandle:
+        """Attach a booster before or after :meth:`start` (e.g. post-separation).
+
+        If *target_lon* and *target_lat* are both provided, the target frame is
+        registered before telemetry starts.  When *start* is ``None``, the new
+        booster starts immediately iff the manager has already been started.
+        """
+        if (target_lon is None) != (target_lat is None):
+            raise ValueError("must supply both target_lon and target_lat together")
+        with self._lock:
+            if booster_id in self._boosters:
+                raise DuplicateBooster(f"duplicate booster id {booster_id!r}")
+            connection = KspConnection(
+                name=f"recovery-{booster_id}",
+                address=self._address,
+                rpc_port=self._rpc_port,
+                stream_port=self._stream_port,
+                telemetry_hz=telemetry_hz if telemetry_hz is not None else self._telemetry_hz,
+            )
+            try:
+                connection.resolve_vessel(vessel_name)
+                handle = VesselHandle(
+                    connection=connection,
+                    vessel=connection.vessel,
+                    controls=connection.controls,
+                    control_hz=control_hz,
+                    debug_provider=lambda: self._debug,
+                )
+                if target_lon is not None and target_lat is not None:
+                    handle.register_target(lon=target_lon, lat=target_lat)
+            except Exception:
+                connection.close()
+                raise
+            self._boosters[booster_id] = handle
+            should_start = self._started if start is None else bool(start)
+        if should_start:
+            try:
+                handle.start()
+            except Exception:
+                with self._lock:
+                    self._boosters.pop(booster_id, None)
+                handle.close()
+                raise
+        return handle
+
+    def detach_booster(self, booster_id: str) -> None:
+        """Remove and close a single booster connection without affecting siblings."""
+        with self._lock:
+            handle = self._boosters.pop(booster_id, None)
+        if handle is None:
+            raise KeyError(f"unknown booster id {booster_id!r}")
+        handle.close()
+
+    def booster_ids(self) -> tuple[str, ...]:
+        """Return a snapshot tuple of currently registered booster IDs."""
+        with self._lock:
+            return tuple(self._boosters.keys())
+
     def start(self) -> None:
         """Launch telemetry threads for all registered boosters.
         Safe to call multiple times (subsequent calls are no-ops for
@@ -223,6 +291,10 @@ class ConnectionManager:
         Must be called **before** :meth:`start`.
         """
         self._require(booster_id).register_target(lon=lon, lat=lat)
+
+    def retarget(self, booster_id: str, *, lon: float, lat: float) -> Any:
+        """Switch the landing-site reference frame for *booster_id* at runtime."""
+        return self._require(booster_id).retarget(lon=lon, lat=lat)
 
     def abort_all(self) -> list[str]:
         """Emergency stop for every open connection: zero throttle and

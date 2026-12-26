@@ -102,6 +102,7 @@ class VesselHandle:
                         vessel_name=str(self._vessel.name),
                         target_lon=self._target_lon,
                         target_lat=self._target_lat,
+                        lock=connection.lock,
                     )
         return self._debug_proxy
 
@@ -268,6 +269,22 @@ class VesselHandle:
         self._connection.register_target(lon=lon, lat=lat)
         if self._debug_proxy is not None:
             self._debug_proxy.set_target(lon=lon, lat=lat)
+
+    def retarget(self, *, lon: float, lat: float) -> Any:
+        """Switch the landing-site reference frame at runtime (safe after ``start()``).
+
+        Rebuilds the target frame and telemetry stream on the connection,
+        invalidates the cached :attr:`body_spec`, and notifies the debug proxy.
+        """
+        frame = self._connection.retarget(lon=lon, lat=lat)
+        self._target_lon = lon
+        self._target_lat = lat
+        with self._body_spec_lock:
+            self._body_spec = None
+        with self._debug_lock:
+            if self._debug_proxy is not None:
+                self._debug_proxy.set_target(lon=lon, lat=lat)
+        return frame
 
     def start(self) -> None:
         """Start telemetry streaming for this vessel. Idempotent."""

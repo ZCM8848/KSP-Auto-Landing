@@ -34,9 +34,10 @@ def coast_aero_nose(vel: np.ndarray, *, max_tilt_deg: float) -> Vec3:
     """Compute a zero-AoA aerodynamic attitude clamped inside *max_tilt_deg*.
 
     Holds prograde while ascending and retrograde while descending so top
-    grid fins stabilize at near-zero angle of attack. Blends on vertical speed
-    ``|vz|`` so point-to-point hops with nonzero horizontal coast velocity stay
-    upright across apogee instead of snapping between prograde and retrograde.
+    grid fins stabilize at near-zero angle of attack. Clamps to *max_tilt_deg*
+    *before* blending on vertical speed ``|vz|`` so point-to-point hops with
+    nonzero horizontal velocity ramp smoothly across apogee instead of
+    snapping to the tilt cone ceiling.
     """
     speed = float(np.linalg.norm(vel))
     vz = float(vel[2])
@@ -44,11 +45,12 @@ def coast_aero_nose(vel: np.ndarray, *, max_tilt_deg: float) -> Vec3:
     if speed <= 1e-6 or abs_vz <= 15.0:
         return (0.0, 0.0, 1.0)
     u = (vel / speed) if vz > 0.0 else (-vel / speed)
+    u, _ = clamp_to_cone(u, max_tilt_deg)
     if abs_vz < 65.0:
         alpha = (abs_vz - 15.0) / 50.0
         u = (1.0 - alpha) * _UP + alpha * u
-    clamped, _ = clamp_to_cone(u, max_tilt_deg)
-    return (float(clamped[0]), float(clamped[1]), float(clamped[2]))
+        u = u / max(float(np.linalg.norm(u)), 1e-12)
+    return (float(u[0]), float(u[1]), float(u[2]))
 
 
 def clamp_angle_to_ref(direction: Vec3, ref: Vec3, max_angle_deg: float) -> Vec3:

@@ -1,6 +1,14 @@
 """Extensible multi-booster kRPC rocket recovery framework."""
 
 from .clock import FramePacer
+from .fleet import (
+    BoosterResult,
+    BoosterTask,
+    BoosterTickEvent,
+    FleetRunner,
+    FleetState,
+    PhysicsBubbleGuard,
+)
 from .ksp import (
     AsyncDebugDrawer,
     BodyInfo,
@@ -20,8 +28,14 @@ from .ksp import (
 __all__ = [
     "AsyncDebugDrawer",
     "BodyInfo",
+    "BoosterResult",
+    "BoosterTask",
+    "BoosterTickEvent",
+    "FleetRunner",
+    "FleetState",
     "FramePacer",
     "ConnectionManager",
+    "PhysicsBubbleGuard",
     "VesselHandle",
     "VesselControls",
     "DebugProxy",

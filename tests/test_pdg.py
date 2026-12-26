@@ -299,3 +299,61 @@ def test_pdg_accel_bias_extreme_twr_and_numba_ballistics() -> None:
     guard.apply(0.6, (0.0, 0.0, 1.0), 0.1, engine_lit=True)
     assert guard.prev_lit
     assert math.isclose(guard.prev_throttle, 0.6, abs_tol=1e-9)
+
+
+def test_pdg_concurrent_distinct_templates_thread_safe() -> None:
+    """Concurrent ascent and descent solves across distinct templates must serialize cleanly."""
+    import threading
+
+    ascent_solver = PdgSolver(
+        BODY,
+        DRAG,
+        config=PdgConfig(enforce_glide_slope=False, terminal_upright_nodes=3),
+    )
+    descent_solver = PdgSolver(
+        BODY,
+        DRAG,
+        config=PdgConfig(enforce_glide_slope=True, terminal_upright_nodes=4),
+    )
+    ascent_solver.warmup()
+    descent_solver.warmup()
+
+    asc_state = _state((0.0, 0.0, 32.0), (0.0, 0.0, 18.0), mass=27800.0)
+    asc_target = TerminalTarget((100.0, 0.0, 356.7), (0.0, 0.0, 0.0))
+    des_state = _state((100.0, 0.0, 356.7), (0.0, 0.0, 0.0), mass=25500.0)
+    des_target = TerminalTarget((0.0, 0.0, 6.7), (0.0, 0.0, -0.8))
+
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+    results: dict[str, np.ndarray] = {}
+
+    def run_ascent() -> None:
+        try:
+            for _ in range(2):
+                barrier.wait(timeout=15.0)
+                sol = ascent_solver.solve(asc_state, target=asc_target)
+                results["ascent"] = sol.plan.positions[-1]
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def run_descent() -> None:
+        try:
+            for _ in range(2):
+                barrier.wait(timeout=15.0)
+                sol = descent_solver.solve(des_state, target=des_target)
+                results["descent"] = sol.plan.positions[-1]
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t_asc = threading.Thread(target=run_ascent)
+    t_des = threading.Thread(target=run_descent)
+    t_asc.start()
+    t_des.start()
+    t_asc.join(timeout=60.0)
+    t_des.join(timeout=60.0)
+
+    assert not t_asc.is_alive() and not t_des.is_alive()
+    assert errors == []
+    assert np.linalg.norm(results["ascent"] - np.asarray(asc_target.position)) < 0.2
+    assert np.linalg.norm(results["descent"] - np.asarray(des_target.position)) < 0.2
+

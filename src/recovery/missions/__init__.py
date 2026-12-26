@@ -4,6 +4,7 @@ Each module composes the mission-agnostic GNC building blocks from
 :mod:`recovery.guidance` for one flight profile.
 """
 
+from .base import MissionCommandProtocol, MissionProtocol
 from .grasshopper import GrasshopperMission, MissionCommand
 from .hop_sizing import (
     AscentMecoDecision,
@@ -23,6 +24,8 @@ __all__ = [
     "HopMode",
     "HopPhase",
     "MissionCommand",
+    "MissionCommandProtocol",
+    "MissionProtocol",
     "derive_mission_params",
     "evaluate_ascent_meco",
 ]

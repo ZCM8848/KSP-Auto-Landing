@@ -43,7 +43,7 @@ from ..dynamics.ballistics import BallisticModel
 from ..plan import Plan, TerminalTarget
 from ..planning.pdg import PdgConfig, PdgSolution, PdgSolver
 from ..planning.replan import ReplanPolicy
-from ..planning.service import PdgPlanner, PdgPlannerProtocol
+from ..planning.service import PdgPlanner, PdgPlannerProtocol, PdgSolveService
 from .base import ModeCommand, ModeStatus
 
 _G0 = 9.80665
@@ -119,6 +119,13 @@ class VerticalLandingConfig:
         )
 
 
+def _plan_priority(plan: Plan | None, now_ut: float) -> float:
+    """Scheduling urgency (s): ``0.0`` when no active plan, else remaining ``t_go``."""
+    if plan is None:
+        return 0.0
+    return max(plan.duration - max(now_ut - plan.t0_ut, 0.0), 0.0)
+
+
 @dataclass(slots=True)
 class _LandingRuntime:
     tuning: LandingTuning
@@ -175,6 +182,8 @@ class VerticalLandingMode:
         ballistics: BallisticModel | None = None,
         engine_policy: EngineClusterPolicy | None = None,
         descent_planner: PdgPlannerProtocol | None = None,
+        solve_service: PdgSolveService | None = None,
+        booster_id: str = "default",
     ) -> None:
         self._body = body
         self._drag = drag
@@ -189,6 +198,8 @@ class VerticalLandingMode:
             else EngineClusterPolicy(self._config.cluster_policy_config())
         )
         self._injected_planner = descent_planner
+        self._solve_service = solve_service
+        self._booster_id = booster_id
         self._dob = DisturbanceObserver(body, drag)
         self._replan_policy = ReplanPolicy(self._config.tuning.replan_period)
         self._replan_enabled = True
@@ -291,10 +302,12 @@ class VerticalLandingMode:
             terminal_upright_nodes=4 if use_funnel else 2,
             terminal_hold_s=2.0 * caps.tau_att if use_funnel else 0.0,
         )
-        return PdgPlanner(
-            PdgSolver(self._body, self._drag, config=des_cfg),
-            name="pdg-descent",
-        )
+        solver = PdgSolver(self._body, self._drag, config=des_cfg)
+        if self._solve_service is not None:
+            slot_id = f"{self._booster_id}:descent"
+            self._solve_service.register(slot_id, solver, replace=True)
+            return self._solve_service.planner(slot_id)
+        return PdgPlanner(solver, name="pdg-descent")
 
     def initialize(
         self,
@@ -497,6 +510,7 @@ class VerticalLandingMode:
                 target=rt.gate_target,
                 available_thrust=t_c,
                 use_warm_start=False,
+                priority=0.0,
             )
             self._replan_policy.mark_replanned(float(state.ut))
         return tuning
@@ -522,6 +536,7 @@ class VerticalLandingMode:
                 state,
                 target=rt.gate_target,
                 available_thrust=self._engine_policy.effective_available_thrust(state),
+                priority=_plan_priority(rt.active_plan, now_ut),
             )
             self._replan_policy.mark_replanned(now_ut)
         elif self._replan_enabled:
@@ -573,6 +588,7 @@ class VerticalLandingMode:
                 state,
                 target=rt.gate_target,
                 available_thrust=self._engine_policy.effective_available_thrust(state),
+                priority=_plan_priority(rt.active_plan, now_ut),
             )
             self._replan_policy.mark_replanned(now_ut)
 
@@ -599,6 +615,7 @@ class VerticalLandingMode:
             target=rt.gate_target,
             available_thrust=self._engine_policy.effective_available_thrust(state),
             use_warm_start=use_warm_start,
+            priority=_plan_priority(rt.active_plan, now_ut),
         )
         self._replan_policy.mark_replanned(now_ut)
 
@@ -698,6 +715,7 @@ class VerticalLandingMode:
                         target=rt.gate_target,
                         available_thrust=self._engine_policy.effective_available_thrust(state),
                         use_warm_start=False,
+                        priority=max(h_agl / max(-float(vel[2]), 1.0), 0.0),
                     )
                     self._replan_policy.mark_replanned(now_ut)
             elif float(vel[2]) <= 0.5 or t_to_apex <= 3.0:
@@ -737,6 +755,14 @@ class VerticalLandingMode:
                                 state
                             ),
                             use_warm_start=have_sol,
+                            priority=(
+                                max(t_ig, 0.0)
+                                + max(
+                                    max(float(r_ig[2]) - pad_z, 0.0)
+                                    / max(-float(v_ig[2]), 1.0),
+                                    0.0,
+                                )
+                            ),
                         )
                     self._replan_policy.mark_replanned(now_ut)
 
@@ -808,6 +834,7 @@ class VerticalLandingMode:
             target=rt.gate_target,
             available_thrust=eff_thr,
             use_warm_start=True,
+            priority=_plan_priority(rt.active_plan, now_ut),
         )
         self._replan_policy.mark_replanned(now_ut)
         tilt_limit = rt.tuning.cmd_max_tilt_deg

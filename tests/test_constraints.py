@@ -260,3 +260,38 @@ def test_vehicle_capabilities_across_vehicle_classes() -> None:
     )
     assert c_limited.slew_limited
     assert c_limited.tilt_deg == pytest.approx(2.0, abs=1e-6)
+
+
+def test_coast_max_angular_rate_bounded_by_coast_authority() -> None:
+    body = BodySpec(
+        mu=25105024000000.0,
+        omega=(0.0, 0.0, 0.0),
+        body_center=(0.0, 0.0, -1600322.525),
+        body_radius=1600322.525,
+        surface_gravity=9.80665,
+    )
+    prop = PropulsionConstraints(min_throttle=0.40, max_throttle=0.95)
+    env = FlightEnvelope(max_tilt_deg=15.0, plan_tilt_margin_deg=2.5, max_angular_rate_deg_s=12.0)
+
+    state = _state(mass=28948.0, avail=432289.0, z=6000.0)
+    state = replace(
+        state,
+        velocity=Vector3(30.0, 0.0, -20.0),
+        moment_of_inertia=Vector3(1.857e5, 2.0e4, 1.857e5),
+        available_reaction_wheel_torque=TorquePair(
+            Vector3(-1000.0, -1000.0, -1000.0), Vector3(1000.0, 1000.0, 1000.0)
+        ),
+        available_engine_torque=TorquePair(
+            Vector3(-3.4e5, 0.0, -3.4e5), Vector3(3.4e5, 0.0, 3.4e5)
+        ),
+    )
+    caps = VehicleCapabilities.from_state(body, state, prop, env)
+    assert caps.alpha_att_coast > 0.0
+    assert caps.alpha_att_coast < caps.alpha_att_min_powered
+    assert 3.0 <= caps.coast_max_angular_rate_deg_s < caps.cmd_max_angular_rate_deg_s
+
+    zero_moi = replace(state, moment_of_inertia=Vector3(0.0, 0.0, 0.0))
+    caps_zero = VehicleCapabilities.from_state(body, zero_moi, prop, env)
+    assert caps_zero.alpha_att_coast == 0.0
+    assert caps_zero.coast_max_angular_rate_deg_s == caps_zero.cmd_max_angular_rate_deg_s
+

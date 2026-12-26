@@ -19,9 +19,12 @@ numbers:
   ``lam_vb > 0`` so ``solve_jax(parameters=...)`` always propagates live
   updates (never ``.convex()`` with runtime ``ox.Parameter``s).
 * **Thread safety**:
-  Each compiled template owns a dedicated ``threading.Lock`` guarding
-  ``solve_jax(...)`` because ``CVXPyPTRSolver`` updates internal parameter
-  buffers during solves.
+  A module-level ``_CVXPY_SOLVE_LOCK`` serializes host CVXPY problem
+  construction, initialization, and ``solve_jax(...)`` execution (plus NumPy
+  result extraction) because host CVXPY is not thread-safe across threads or
+  distinct templates.  Each compiled template also owns a ``threading.Lock``
+  guarding its internal parameter buffers (lock order:
+  ``_CACHE_LOCK -> _CVXPY_SOLVE_LOCK -> entry.lock``).
 
 ``jax`` and ``openscvx`` are imported lazily inside solver methods, so
 importing this module never requires optional dependencies to be installed.
@@ -213,6 +216,7 @@ class _TemplateEntry:
 
 
 _CACHE_LOCK = threading.Lock()
+_CVXPY_SOLVE_LOCK = threading.Lock()
 _TEMPLATE_CACHE: dict[_TemplateKey, _TemplateEntry] = {}
 
 
@@ -437,8 +441,9 @@ def _get_template(config: PdgConfig) -> _TemplateEntry:
         entry = _TEMPLATE_CACHE.get(key)
         if entry is not None:
             return entry
-        prob = _build_nondim_problem(config)
-        prob.initialize()
+        with _CVXPY_SOLVE_LOCK:
+            prob = _build_nondim_problem(config)
+            prob.initialize()
         x_init, x_term, x_guess, u_guess, td_slice = _extract_template_defaults(prob)
         entry = _TemplateEntry(
             problem=prob,
@@ -815,7 +820,7 @@ class PdgSolver:
         active_params = {k: v for k, v in params.items() if k in prob.parameters}
 
         t0 = time.perf_counter()
-        with entry.lock:
+        with _CVXPY_SOLVE_LOCK, entry.lock:
             res = prob.solve_jax(
                 x_initial=jnp.asarray(x_init),
                 x_final=jnp.asarray(x_term),
@@ -826,14 +831,13 @@ class PdgSolver:
             )
             block_until_ready: Any = jax.block_until_ready
             block_until_ready(res.X[-1])
-        solve_ms = (time.perf_counter() - t0) * 1000.0
-
-        converged = bool(np.asarray(res.converged).item())
-        pos_sol = np.asarray(res.nodes["position"], dtype=float) * l_ref + rf
-        vel_sol = np.asarray(res.nodes["velocity"], dtype=float) * v_ref
-        mass_sol = np.asarray(res.nodes["mass"], dtype=float).reshape(-1) * m_ref
-        thr_sol = np.asarray(res.nodes["thrust"], dtype=float) * t_max_plan
-        t_sol = np.asarray(res.nodes["time"], dtype=float).reshape(-1) * t_ref
+            solve_ms = (time.perf_counter() - t0) * 1000.0
+            converged = bool(np.asarray(res.converged).item())
+            pos_sol = np.asarray(res.nodes["position"], dtype=float) * l_ref + rf
+            vel_sol = np.asarray(res.nodes["velocity"], dtype=float) * v_ref
+            mass_sol = np.asarray(res.nodes["mass"], dtype=float).reshape(-1) * m_ref
+            thr_sol = np.asarray(res.nodes["thrust"], dtype=float) * t_max_plan
+            t_sol = np.asarray(res.nodes["time"], dtype=float).reshape(-1) * t_ref
         t_sol = np.maximum.accumulate(t_sol - t_sol[0])
         tf_s = float(t_sol[-1])
 

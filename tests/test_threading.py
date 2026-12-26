@@ -253,3 +253,148 @@ def test_telemetry_stop_skips_remove_if_thread_stuck() -> None:
 
     release.set()
     thread.join(timeout=2.0)
+
+
+def test_shared_debug_connection_serializes_multi_booster_proxies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two proxies sharing one DebugConnection must serialize drawing RPCs."""
+    v1 = FakeVessel(name="VTVL-A")
+    v2 = FakeVessel(name="VTVL-B")
+    client = _connect(monkeypatch, v1, v2)
+
+    in_flight = 0
+    max_in_flight = 0
+    counter_lock = threading.Lock()
+    drawing = client.drawing
+    real_add_line = drawing.add_line
+
+    def tracked_add_line(*args: Any, **kwargs: Any) -> Any:
+        nonlocal in_flight, max_in_flight
+        with counter_lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        try:
+            time.sleep(0.01)
+            return real_add_line(*args, **kwargs)
+        finally:
+            with counter_lock:
+                in_flight -= 1
+
+    monkeypatch.setattr(drawing, "add_line", tracked_add_line)
+
+    km = ConnectionManager()
+    b1 = km.add_booster("a", "VTVL-A")
+    b2 = km.add_booster("b", "VTVL-B")
+    km.register_target("a", lon=-74.473, lat=-0.185)
+    km.register_target("b", lon=-74.470, lat=-0.185)
+    km.enable_debug()
+
+    p1 = b1.debug
+    p2 = b2.debug
+    assert p1._lock is p2._lock
+
+    barrier = threading.Barrier(2)
+
+    def draw_worker(proxy: Any) -> None:
+        barrier.wait()
+        for idx in range(3):
+            proxy.line((0.0, 0.0, float(idx)), (1.0, 0.0, float(idx)))
+            _ = proxy.trajectories
+
+    t1 = threading.Thread(target=draw_worker, args=(p1,))
+    t2 = threading.Thread(target=draw_worker, args=(p2,))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert max_in_flight == 1, f"observed {max_in_flight} concurrent drawing RPCs on shared socket"
+    km.close()
+
+
+def test_profiler_thread_safe_when_enabled() -> None:
+    """Concurrent section/report/take calls must not raise or lose counts."""
+    from recovery.perf import Profiler
+
+    prof = Profiler()
+    prof.enable()
+    n_threads = 6
+    n_iters = 200
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(n_threads + 1)
+
+    def worker() -> None:
+        try:
+            barrier.wait()
+            for _ in range(n_iters):
+                with prof.section("tick"):
+                    pass
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    collected_reports = 0
+
+    def reader() -> None:
+        nonlocal collected_reports
+        try:
+            barrier.wait()
+            for _ in range(50):
+                _ = prof.report()
+                collected_reports += 1
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(n_threads)]
+    threads.append(threading.Thread(target=reader))
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert collected_reports == 50
+    report = prof.report()
+    assert report["tick"][0] == n_threads * n_iters
+    taken = prof.take()
+    assert "tick" in taken
+    assert prof.report() == {}
+
+
+def test_profiler_scoped_metrics_isolated_per_thread() -> None:
+    """Scoped profiler buckets must isolate concurrent threads cleanly."""
+    from recovery.perf import Profiler
+
+    prof = Profiler()
+    prof.enable()
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def worker(scope: str, section: str, count: int) -> None:
+        try:
+            barrier.wait()
+            with prof.scope(scope):
+                for _ in range(count):
+                    with prof.section(section):
+                        pass
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=worker, args=("b1", "ctl.apply", 120))
+    t2 = threading.Thread(target=worker, args=("b2", "ctl.apply", 80))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert errors == []
+    scoped = prof.report_by_scope()
+    assert scoped["b1"]["ctl.apply"][0] == 120
+    assert scoped["b2"]["ctl.apply"][0] == 80
+    assert prof.report()["ctl.apply"][0] == 200
+    taken = prof.take_by_scope()
+    assert set(taken) == {"b1", "b2"}
+    assert prof.report_by_scope() == {}
+    assert prof.report() == {}
+
+

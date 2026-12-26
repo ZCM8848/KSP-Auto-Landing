@@ -24,7 +24,7 @@ from ..guidance.modes.landing import LandingStage, VerticalLandingMode
 from ..guidance.plan import Plan, TerminalTarget
 from ..guidance.planning.pdg import PdgConfig, PdgSolver
 from ..guidance.planning.replan import ReplanPolicy
-from ..guidance.planning.service import PdgPlanner, PdgPlannerProtocol
+from ..guidance.planning.service import PdgPlanner, PdgPlannerProtocol, PdgSolveService
 from ..specs import BodySpec, DragSpec
 from ..types import FlightState
 from .hop_sizing import (
@@ -84,6 +84,13 @@ class _TickOutput:
     solver_err: str | None = None
 
 
+def _plan_priority(plan: Plan | None, now_ut: float) -> float:
+    """Scheduling urgency (s): ``0.0`` when no active plan, else remaining ``t_go``."""
+    if plan is None:
+        return 0.0
+    return max(plan.duration - max(now_ut - plan.t0_ut, 0.0), 0.0)
+
+
 @dataclass(slots=True)
 class _MissionRuntime:
     """Post-``start()`` runtime context (eliminates optional-field asserts)."""
@@ -112,6 +119,8 @@ class GrasshopperMission:
         config: GrasshopperConfig | None = None,
         ascent_planner: PdgPlannerProtocol | None = None,
         descent_planner: PdgPlannerProtocol | None = None,
+        solve_service: PdgSolveService | None = None,
+        booster_id: str = "default",
     ) -> None:
         self._body = body
         self._drag = drag
@@ -120,6 +129,8 @@ class GrasshopperMission:
         self._config = config if config is not None else GrasshopperConfig()
         self._injected_ascent = ascent_planner
         self._injected_descent = descent_planner
+        self._solve_service = solve_service
+        self._booster_id = booster_id
 
         self._guard = CommandGuard(
             propulsion=self._config.propulsion,
@@ -219,12 +230,13 @@ class GrasshopperMission:
     def refresh_ascent(self, state: FlightState) -> None:
         """Queue a fresh ascent solve from *state* and sync the replan clock."""
         rt = self._require_runtime()
+        now_ut = float(state.ut)
         rt.ascent.refresh(
             state,
             target=rt.ascent_target,
             available_thrust=self._engine_policy.effective_available_thrust(state),
+            priority=_plan_priority(rt.active_ascent_plan, now_ut),
         )
-        now_ut = float(state.ut)
         self._replan_policy.mark_replanned(now_ut)
         rt.prev_ut = now_ut
 
@@ -271,10 +283,12 @@ class GrasshopperMission:
             enforce_glide_slope=False,
             terminal_upright_nodes=asc_upright,
         )
-        return PdgPlanner(
-            PdgSolver(self._body, self._drag, config=asc_cfg),
-            name="pdg-ascent",
-        )
+        solver = PdgSolver(self._body, self._drag, config=asc_cfg)
+        if self._solve_service is not None:
+            slot_id = f"{self._booster_id}:ascent"
+            self._solve_service.register(slot_id, solver, replace=True)
+            return self._solve_service.planner(slot_id)
+        return PdgPlanner(solver, name="pdg-ascent")
 
     def start(self, initial_state: FlightState, *, plan_ascent: bool = True) -> None:
         """Capture launchpad reference, derive physics params, start planners."""
@@ -324,6 +338,8 @@ class GrasshopperMission:
             ballistics=self._ballistics,
             engine_policy=self._engine_policy,
             descent_planner=self._injected_descent,
+            solve_service=self._solve_service,
+            booster_id=self._booster_id,
         )
         use_funnel = derived.tuning.capabilities.can_hover or derived.meco_h_agl >= 1500.0
         landing.initialize(
@@ -343,7 +359,7 @@ class GrasshopperMission:
         ascent.reset()
         ascent.start()
         if plan_ascent:
-            ascent.refresh(initial_state, target=ascent_target)
+            ascent.refresh(initial_state, target=ascent_target, priority=0.0)
 
         self._runtime = _MissionRuntime(
             derived=derived,
@@ -394,6 +410,7 @@ class GrasshopperMission:
             state,
             target=rt.ascent_target,
             available_thrust=self._engine_policy.effective_available_thrust(state),
+            priority=_plan_priority(rt.active_ascent_plan, now_ut),
         )
         self._replan_policy.mark_replanned(now_ut)
 
@@ -416,7 +433,11 @@ class GrasshopperMission:
         out.active_plan = rt.active_ascent_plan
         h_pad_clear = max(float(state.position.z) - float(rt.launch_pos[2]), 0.0)
         if h_pad_clear >= rt.derived.pad_clear_height:
-            rt.ascent.refresh(state, target=rt.ascent_target)
+            rt.ascent.refresh(
+                state,
+                target=rt.ascent_target,
+                priority=_plan_priority(rt.active_ascent_plan, now_ut),
+            )
             self._replan_policy.mark_replanned(now_ut)
             self._phase = HopPhase.ASCENT_DIVERT
 
@@ -637,13 +658,18 @@ class GrasshopperMission:
             out.active_plan = None
 
         self._record_lit_transition(out.engine_lit)
+        rate_lim = (
+            tuning.capabilities.cmd_max_angular_rate_deg_s
+            if out.engine_lit
+            else tuning.capabilities.coast_max_angular_rate_deg_s
+        )
         guarded = self._guard.apply(
             out.throttle,
             out.nose,
             step_dt,
             engine_lit=out.engine_lit,
             max_tilt_deg=out.tilt_override,
-            max_angular_rate_deg_s=tuning.capabilities.cmd_max_angular_rate_deg_s,
+            max_angular_rate_deg_s=rate_lim,
         )
         return MissionCommand(
             phase=self._phase,

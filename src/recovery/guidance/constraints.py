@@ -188,6 +188,7 @@ class VehicleCapabilities:
     alpha_att_min_powered: float
     alpha_att_coast: float
     cmd_max_angular_rate_deg_s: float
+    coast_max_angular_rate_deg_s: float
     t_brake: float
     autopilot_smoothing_s: float
     autopilot_attenuation_deg: float
@@ -294,6 +295,17 @@ class VehicleCapabilities:
         else:
             cmd_max_angular_rate_deg_s = envelope.max_angular_rate_deg_s
 
+        coast_overshoot_rad = math.radians(max(envelope.plan_tilt_margin_deg, 1.5))
+        if alpha_att_coast > 0.0:
+            omega_coast_deg_s = math.degrees(
+                math.sqrt(2.0 * alpha_att_coast * coast_overshoot_rad)
+            )
+            coast_max_angular_rate_deg_s = min(
+                cmd_max_angular_rate_deg_s, max(omega_coast_deg_s, 3.0)
+            )
+        else:
+            coast_max_angular_rate_deg_s = cmd_max_angular_rate_deg_s
+
         omega_rad = math.radians(cmd_max_angular_rate_deg_s)
         alpha_ref = (
             0.5 * (alpha_att_powered + alpha_att_min_powered)
@@ -371,6 +383,7 @@ class VehicleCapabilities:
             alpha_att_min_powered=alpha_att_min_powered,
             alpha_att_coast=alpha_att_coast,
             cmd_max_angular_rate_deg_s=cmd_max_angular_rate_deg_s,
+            coast_max_angular_rate_deg_s=coast_max_angular_rate_deg_s,
             t_brake=t_brake,
             autopilot_smoothing_s=t_smooth,
             autopilot_attenuation_deg=autopilot_attenuation_deg,

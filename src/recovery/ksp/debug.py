@@ -54,11 +54,17 @@ class DebugConnection:
         )
         self._closed = False
         self._close_lock = threading.Lock()
+        self._lock = threading.RLock()
 
     @property
     def client(self) -> Any:
         """The underlying kRPC ``Client`` for this debug session."""
         return self._client
+
+    @property
+    def lock(self) -> threading.RLock:
+        """Shared re-entrant lock serializing all proxies on this connection."""
+        return self._lock
 
     @property
     def closed(self) -> bool:
@@ -73,7 +79,8 @@ class DebugConnection:
             if self._closed:
                 return
             self._closed = True
-            self._client.close()
+            with self._lock:
+                self._client.close()
 
 
 class DebugLine:
@@ -283,6 +290,7 @@ class DebugProxy:
         vessel_name: str,
         target_lon: float | None,
         target_lat: float | None,
+        lock: threading.RLock | None = None,
     ) -> None:
         self._client = client
         self._body_name = body_name
@@ -293,11 +301,9 @@ class DebugProxy:
         self._debug_vessel: Any = None
         self._owned: list[Any] = []
         self._trajectories: dict[str, DebugTrajectory] = {}
-        # Guards the internal containers (_frames / _owned / _trajectories /
-        # _debug_vessel).  Multiple vessels' proxies share one debug
-        # connection and may be driven from several threads; an RLock keeps
-        # nested calls (e.g. trajectory() -> _frame()) safe.
-        self._lock = threading.RLock()
+        # Guards internal containers and serializes RPCs across proxies that
+        # share one DebugConnection.  An RLock keeps nested calls safe.
+        self._lock = lock if lock is not None else threading.RLock()
 
     def _resolve_debug_vessel(self) -> Any:
         """Lazily find this vessel on the debug connection by name."""
@@ -462,7 +468,8 @@ class DebugProxy:
     @property
     def trajectories(self) -> dict[str, DebugTrajectory]:
         """A shallow copy of ``{name: DebugTrajectory}``."""
-        return dict(self._trajectories)
+        with self._lock:
+            return dict(self._trajectories)
 
     def clear(self, name: str) -> None:
         """Remove the named trajectory and delete its registration."""

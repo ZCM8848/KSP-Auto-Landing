@@ -29,6 +29,7 @@ from recovery.guidance import (
     evaluate_coast_relight,
     predict_ballistic_apogee,
     propagate_ballistic_for,
+    tilt_angle_deg,
 )
 from recovery.specs import BodySpec, DragSpec
 from recovery.types import FlightState, Quaternion, Situation, TorquePair, Vector3
@@ -308,3 +309,22 @@ def test_evaluate_coast_relight_funnel_and_tracker() -> None:
     assert des_p[2] == pytest.approx(3000.0)
     assert des_v[2] == pytest.approx(-80.0)
     _ = PdgSolution
+
+
+def test_coast_aero_nose_ramps_smoothly_independent_of_horizontal_speed() -> None:
+    from recovery.guidance.control.tracking import coast_aero_nose
+
+    max_tilt = 8.7
+    for vh in (40.0, 100.0):
+        t_15 = tilt_angle_deg(coast_aero_nose(np.array([vh, 0.0, -15.0]), max_tilt_deg=max_tilt))
+        t_23 = tilt_angle_deg(coast_aero_nose(np.array([vh, 0.0, -23.0]), max_tilt_deg=max_tilt))
+        assert t_15 == pytest.approx(0.0, abs=1e-9)
+        assert t_23 < 2.0, f"vh={vh}: tilt jumped prematurely to {t_23:.2f} deg at vz=-23"
+
+        samples = [
+            tilt_angle_deg(coast_aero_nose(np.array([vh, 0.0, vz]), max_tilt_deg=max_tilt))
+            for vz in (-15.0, -25.0, -40.0, -55.0, -65.0)
+        ]
+        assert all(b > a for a, b in zip(samples, samples[1:], strict=False)), samples
+        assert samples[-1] == pytest.approx(max_tilt, abs=1e-2)
+

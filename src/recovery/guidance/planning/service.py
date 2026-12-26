@@ -15,10 +15,11 @@ matching :class:`PdgSolverProtocol` (typically :class:`~recovery.guidance.pdg.Pd
 
 from __future__ import annotations
 
+import heapq
 import logging
+import math
 import threading
 import time
-from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
@@ -84,6 +85,7 @@ class PdgPlannerProtocol(Protocol):
         tf_hint: float | None = None,
         accel_bias: np.ndarray | None = None,
         use_warm_start: bool = True,
+        priority: float = math.inf,
     ) -> None: ...
 
     def wait_idle(self, timeout: float = 5.0) -> bool: ...
@@ -113,6 +115,8 @@ class _RefreshRequest:
     accel_bias: np.ndarray | None
     use_warm_start: bool
     generation: int
+    priority: float
+    seq: int
 
 
 @dataclass(slots=True)
@@ -120,7 +124,6 @@ class _BoosterSlot:
     booster_id: str
     solver: PdgSolverProtocol
     pending: _RefreshRequest | None = None
-    in_queue: bool = False
     solving: bool = False
     generation: int = 0
     latest: PdgSolution | None = None
@@ -134,9 +137,11 @@ class PdgSolveService:
     """Multi-booster asynchronous OpenSCvx PDG solve service.
 
     Each booster gets its own solver instance and an isolated slot.  Refresh
-    requests are latest-wins per booster, and ``reset(booster_id)`` increments
-    the slot generation so any in-flight solve for an older generation is
-    discarded instead of overwriting post-reset state.
+    requests are latest-wins per booster and scheduled by ascending
+    ``priority`` (smaller values run first; ties broken FIFO by sequence
+    number).  ``reset(booster_id)`` increments the slot generation so any
+    in-flight solve for an older generation is discarded instead of
+    overwriting post-reset state.
     """
 
     def __init__(self, *, workers: int = 1, name: str = "pdg-worker") -> None:
@@ -146,7 +151,8 @@ class PdgSolveService:
         self._name = name
         self._cond = threading.Condition(threading.Lock())
         self._slots: dict[str, _BoosterSlot] = {}
-        self._ready: deque[str] = deque()
+        self._ready: list[tuple[float, int, str]] = []
+        self._seq = 0
         self._stopping = False
         self._threads: list[threading.Thread] = []
 
@@ -157,12 +163,38 @@ class PdgSolveService:
     def __exit__(self, *_: object) -> None:
         self.stop()
 
-    def register(self, booster_id: str, solver: PdgSolverProtocol) -> None:
-        """Register *solver* under *booster_id*."""
+    def register(
+        self, booster_id: str, solver: PdgSolverProtocol, *, replace: bool = False
+    ) -> None:
+        """Register *solver* under *booster_id*.
+
+        When *replace* is ``True`` and *booster_id* already exists, the old
+        slot is replaced with a bumped generation so any in-flight solve for
+        the previous slot cannot publish stale results.
+        """
         with self._cond:
-            if booster_id in self._slots:
-                raise ValueError(f"booster {booster_id!r} is already registered")
+            existing = self._slots.get(booster_id)
+            if existing is not None:
+                if not replace:
+                    raise ValueError(f"booster {booster_id!r} is already registered")
+                self._slots[booster_id] = _BoosterSlot(
+                    booster_id=booster_id,
+                    solver=solver,
+                    generation=existing.generation + 1,
+                )
+                self._cond.notify_all()
+                return
             self._slots[booster_id] = _BoosterSlot(booster_id=booster_id, solver=solver)
+
+    def planner(self, booster_id: str) -> PdgPlannerProtocol:
+        """Return a per-booster :class:`PdgPlannerProtocol` view over *booster_id*.
+
+        Calling ``stop()`` on the returned planner resets only its own slot
+        without stopping the shared service.
+        """
+        with self._cond:
+            self._require_slot(booster_id)
+        return _ServiceSlotPlanner(self, booster_id)
 
     def unregister(self, booster_id: str) -> None:
         """Remove *booster_id* from the service."""
@@ -171,7 +203,6 @@ class PdgSolveService:
             if slot is None:
                 raise KeyError(f"unknown booster id {booster_id!r}")
             slot.pending = None
-            slot.in_queue = False
             slot.generation += 1
             self._cond.notify_all()
 
@@ -231,6 +262,20 @@ class PdgSolveService:
                 slot.last_error = None
             self._cond.notify_all()
 
+    def _enqueue_locked(self, slot: _BoosterSlot) -> None:
+        """Push *slot*'s pending request onto the min-heap (caller holds ``_cond``)."""
+        req = slot.pending
+        if req is None:
+            return
+        heapq.heappush(self._ready, (req.priority, req.seq, slot.booster_id))
+        if len(self._ready) > 4 * max(len(self._slots), 1):
+            self._ready = [
+                (s.pending.priority, s.pending.seq, bid)
+                for bid, s in self._slots.items()
+                if s.pending is not None and not s.solving
+            ]
+            heapq.heapify(self._ready)
+
     def refresh(
         self,
         booster_id: str,
@@ -243,11 +288,18 @@ class PdgSolveService:
         tf_hint: float | None = None,
         accel_bias: np.ndarray | None = None,
         use_warm_start: bool = True,
+        priority: float = math.inf,
     ) -> None:
-        """Queue a latest-wins replanning request for *booster_id* (non-blocking)."""
+        """Queue a latest-wins replanning request for *booster_id* (non-blocking).
+
+        Smaller *priority* values are dispatched ahead of larger ones (e.g.
+        remaining time-to-go in seconds); equal priorities are served FIFO.
+        """
         bias_copy = None if accel_bias is None else np.asarray(accel_bias, dtype=np.float64).copy()
+        prio = math.inf if math.isnan(priority) else float(priority)
         with self._cond:
             slot = self._require_slot(booster_id)
+            self._seq += 1
             slot.pending = _RefreshRequest(
                 state=state,
                 target=target,
@@ -258,10 +310,11 @@ class PdgSolveService:
                 accel_bias=bias_copy,
                 use_warm_start=use_warm_start,
                 generation=slot.generation,
+                priority=prio,
+                seq=self._seq,
             )
-            if not slot.in_queue and not slot.solving:
-                slot.in_queue = True
-                self._ready.append(booster_id)
+            if not slot.solving:
+                self._enqueue_locked(slot)
             self._cond.notify()
 
     def is_busy(self, booster_id: str | None = None) -> bool:
@@ -332,24 +385,29 @@ class PdgSolveService:
     def _run(self) -> None:
         while True:
             with self._cond:
-                while not self._stopping and not self._ready:
-                    self._cond.wait()
-                if self._stopping:
-                    return
-                booster_id = self._ready.popleft()
-                slot = self._slots.get(booster_id)
-                if slot is None:
-                    continue
-                slot.in_queue = False
-                req = slot.pending
-                slot.pending = None
-                if req is None:
-                    self._cond.notify_all()
-                    continue
-                slot.solving = True
-                solver = slot.solver
-                prev = None if slot.latest is None else slot.latest.plan
-                req_gen = req.generation
+                while True:
+                    if self._stopping:
+                        return
+                    if not self._ready:
+                        self._cond.wait()
+                        continue
+                    _, seq, booster_id = heapq.heappop(self._ready)
+                    cand_slot = self._slots.get(booster_id)
+                    if (
+                        cand_slot is None
+                        or cand_slot.solving
+                        or cand_slot.pending is None
+                        or cand_slot.pending.seq != seq
+                    ):
+                        continue
+                    slot = cand_slot
+                    req = cand_slot.pending
+                    cand_slot.pending = None
+                    cand_slot.solving = True
+                    solver = cand_slot.solver
+                    prev = None if cand_slot.latest is None else cand_slot.latest.plan
+                    req_gen = req.generation
+                    break
 
             use_prev = prev if req.use_warm_start else None
             sol: PdgSolution | None = None
@@ -382,25 +440,101 @@ class PdgSolveService:
             now = time.monotonic()
             with self._cond:
                 slot_after = self._slots.get(booster_id)
-                if slot_after is not None:
-                    slot_after.solving = False
-                    if slot_after.generation == req_gen:
+                if slot_after is slot:
+                    slot.solving = False
+                    if slot.generation == req_gen:
                         if sol is not None:
-                            slot_after.latest = sol
-                            slot_after.last_plan_wall = now
-                            slot_after.last_error = None if sol.converged else "SCvx not converged"
-                            slot_after.solve_count += 1
+                            slot.latest = sol
+                            slot.last_plan_wall = now
+                            slot.last_error = None if sol.converged else "SCvx not converged"
+                            slot.solve_count += 1
                         else:
-                            slot_after.last_error = err_msg or "PDG solve failed"
-                            slot_after.fail_count += 1
-                    if (
-                        slot_after.pending is not None
-                        and not slot_after.in_queue
-                        and not self._stopping
-                    ):
-                        slot_after.in_queue = True
-                        self._ready.append(booster_id)
+                            slot.last_error = err_msg or "PDG solve failed"
+                            slot.fail_count += 1
+                    if slot.pending is not None and not self._stopping:
+                        self._enqueue_locked(slot)
                 self._cond.notify_all()
+
+
+class _ServiceSlotPlanner:
+    """Per-booster :class:`PdgPlannerProtocol` view over a shared service.
+
+    ``stop()`` resets only this booster's slot so sibling boosters sharing the
+    same :class:`PdgSolveService` keep running uninterrupted.
+    """
+
+    def __init__(self, service: PdgSolveService, booster_id: str) -> None:
+        self._service = service
+        self._booster_id = booster_id
+
+    @property
+    def last_error(self) -> str | None:
+        return self._service.last_error(self._booster_id)
+
+    @property
+    def solve_count(self) -> int:
+        return self._service.stats(self._booster_id).solve_count
+
+    @property
+    def fail_count(self) -> int:
+        return self._service.stats(self._booster_id).fail_count
+
+    @property
+    def is_busy(self) -> bool:
+        return self._service.is_busy(self._booster_id)
+
+    def start(self) -> None:
+        """Start the shared service worker thread(s) (idempotent)."""
+        self._service.start()
+
+    def stop(self) -> None:
+        """Reset only this booster's slot without stopping the shared service."""
+        self._service.reset(self._booster_id)
+
+    def warmup(self) -> None:
+        """Warm up this slot's solver if it exposes a ``warmup()`` hook."""
+        self._service.warmup(self._booster_id)
+
+    def reset(self) -> None:
+        """Discard pending requests, cached solutions, and errors for this slot."""
+        self._service.reset(self._booster_id)
+
+    def refresh(
+        self,
+        state: FlightState,
+        *,
+        target: TerminalTarget,
+        available_thrust: float | None = None,
+        isp: float | None = None,
+        dry_mass: float | None = None,
+        tf_hint: float | None = None,
+        accel_bias: np.ndarray | None = None,
+        use_warm_start: bool = True,
+        priority: float = math.inf,
+    ) -> None:
+        """Queue a latest-wins replanning request for this slot."""
+        self._service.refresh(
+            self._booster_id,
+            state,
+            target=target,
+            available_thrust=available_thrust,
+            isp=isp,
+            dry_mass=dry_mass,
+            tf_hint=tf_hint,
+            accel_bias=accel_bias,
+            use_warm_start=use_warm_start,
+            priority=priority,
+        )
+
+    def wait_idle(self, timeout: float = 5.0) -> bool:
+        """Block until this slot has no pending or active solve."""
+        return self._service.wait_idle(self._booster_id, timeout=timeout)
+
+    def latest_solution(self) -> PdgSolution | None:
+        return self._service.latest_solution(self._booster_id)
+
+    def latest_plan(self) -> Plan | None:
+        return self._service.latest_plan(self._booster_id)
 
 
 class PdgPlanner:
@@ -467,6 +601,7 @@ class PdgPlanner:
         tf_hint: float | None = None,
         accel_bias: np.ndarray | None = None,
         use_warm_start: bool = True,
+        priority: float = math.inf,
     ) -> None:
         """Queue a latest-wins replanning request (non-blocking)."""
         self._service.refresh(
@@ -479,6 +614,7 @@ class PdgPlanner:
             tf_hint=tf_hint,
             accel_bias=accel_bias,
             use_warm_start=use_warm_start,
+            priority=priority,
         )
 
     def wait_idle(self, timeout: float = 5.0) -> bool:

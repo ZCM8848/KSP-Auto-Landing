@@ -24,8 +24,16 @@ Section names currently emitted by the framework:
 
 from __future__ import annotations
 
+import contextvars
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
+
+_ACTIVE_SCOPE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "recovery_profiler_scope", default=None
+)
 
 
 class _Section:
@@ -43,10 +51,18 @@ class _Section:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         dt = time.perf_counter_ns() - self._t0
-        totals = self._prof._totals
-        totals[self._name] = totals.get(self._name, 0) + dt
-        counts = self._prof._counts
-        counts[self._name] = counts.get(self._name, 0) + 1
+        prof = self._prof
+        scope = _ACTIVE_SCOPE.get()
+        with prof._lock:
+            totals = prof._totals
+            totals[self._name] = totals.get(self._name, 0) + dt
+            counts = prof._counts
+            counts[self._name] = counts.get(self._name, 0) + 1
+            if scope is not None:
+                s_totals = prof._scoped_totals.setdefault(scope, {})
+                s_totals[self._name] = s_totals.get(self._name, 0) + dt
+                s_counts = prof._scoped_counts.setdefault(scope, {})
+                s_counts[self._name] = s_counts.get(self._name, 0) + 1
 
 
 class _Noop:
@@ -65,16 +81,21 @@ _NOOP = _Noop()
 
 
 class Profiler:
-    """Accumulates named section durations in nanoseconds.
+    """Accumulates named section durations in nanoseconds (optionally per scope).
 
-    Not thread-safe by design: the instrumented framework paths all run on the
-    control thread, and diagnostic accuracy is preferred over locking overhead.
+    Disabled ``section()`` calls stay lock-free via a shared no-op context
+    manager.  Accumulator updates, :meth:`take`, :meth:`report`,
+    :meth:`take_by_scope`, and :meth:`report_by_scope` are guarded by a lock
+    so concurrent booster threads can safely enable profiling simultaneously.
     """
 
     def __init__(self) -> None:
         self._enabled = False
+        self._lock = threading.Lock()
         self._totals: dict[str, int] = {}
         self._counts: dict[str, int] = {}
+        self._scoped_totals: dict[str, dict[str, int]] = {}
+        self._scoped_counts: dict[str, dict[str, int]] = {}
 
     @property
     def enabled(self) -> bool:
@@ -86,6 +107,15 @@ class Profiler:
     def disable(self) -> None:
         self._enabled = False
 
+    @contextmanager
+    def scope(self, name: str) -> Iterator[None]:
+        """Bind subsequent sections on this thread/context to *name*."""
+        token = _ACTIVE_SCOPE.set(name)
+        try:
+            yield
+        finally:
+            _ACTIVE_SCOPE.reset(token)
+
     def section(self, name: str) -> Any:
         """Return a context manager timing *name*, or a no-op when disabled."""
         if not self._enabled:
@@ -95,17 +125,44 @@ class Profiler:
     def take(self) -> dict[str, int]:
         """Return accumulated nanoseconds per section since the last take.
 
-        Resets the accumulators, so the next :meth:`take` covers only the
-        sections recorded afterwards.
+        Resets both flat and scoped accumulators, so the next :meth:`take`
+        covers only the sections recorded afterwards.
         """
-        out = self._totals
-        self._totals = {}
-        self._counts = {}
-        return out
+        with self._lock:
+            out = self._totals
+            self._totals = {}
+            self._counts = {}
+            self._scoped_totals = {}
+            self._scoped_counts = {}
+            return out
+
+    def take_by_scope(self) -> dict[str, dict[str, int]]:
+        """Return ``{scope: {name: total_ns}}`` and reset all accumulators."""
+        with self._lock:
+            out = self._scoped_totals
+            self._totals = {}
+            self._counts = {}
+            self._scoped_totals = {}
+            self._scoped_counts = {}
+            return out
 
     def report(self) -> dict[str, tuple[int, int]]:
         """Return ``{name: (calls, total_ns)}`` without resetting."""
-        return {name: (self._counts.get(name, 0), total) for name, total in self._totals.items()}
+        with self._lock:
+            return {
+                name: (self._counts.get(name, 0), total) for name, total in self._totals.items()
+            }
+
+    def report_by_scope(self) -> dict[str, dict[str, tuple[int, int]]]:
+        """Return ``{scope: {name: (calls, total_ns)}}`` without resetting."""
+        with self._lock:
+            return {
+                scope: {
+                    name: (self._scoped_counts.get(scope, {}).get(name, 0), total)
+                    for name, total in totals.items()
+                }
+                for scope, totals in self._scoped_totals.items()
+            }
 
 
 PROFILER = Profiler()

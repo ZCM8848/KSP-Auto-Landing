@@ -671,7 +671,7 @@ def test_coast_holds_retrograde_and_triggers_attitude_divergence_relight() -> No
         retro = -vel / float(np.linalg.norm(vel))
         pos = np.array([0.0, 0.0, VTVL_GRIDFIN.pad_z + 4000.0], dtype=float)
         coast_state = _make_state(VTVL_GRIDFIN, 10.0, pos, vel, 22000.0, retro, 0.0)
-        cmd = mission.step(coast_state, dt=1.0)
+        cmd = mission.step(coast_state, dt=3.0)
         assert cmd.phase == HopPhase.COAST
         assert not cmd.engine_lit
         assert cmd.brakes is True

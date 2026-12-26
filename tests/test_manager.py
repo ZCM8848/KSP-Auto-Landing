@@ -332,3 +332,67 @@ def test_close_resets_autopilot_and_handles_stream_remove_error(
     assert reset_calls == 1
     assert client.closed is True
     assert km.close in unregistered
+
+
+def test_attach_and_detach_booster_after_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    vessel_a = FakeVessel(name="Core")
+    vessel_b = FakeVessel(name="Side-A")
+    client = FakeClient([vessel_a, vessel_b])
+    monkeypatch.setattr("recovery.ksp.connection.krpc.connect", lambda **kw: client)
+
+    with ConnectionManager(telemetry_hz=50.0) as km:
+        km.add_booster("core", "Core")
+        km.start()
+        # add_booster still rejects after start()
+        with pytest.raises(RuntimeError):
+            km.add_booster("late", "Side-A")
+        # attach_booster works after start() with optional inline target
+        side = km.attach_booster(
+            "side_a",
+            "Side-A",
+            target_lon=-74.47,
+            target_lat=-0.18,
+            telemetry_hz=50.0,
+        )
+        assert km.booster_ids() == ("core", "side_a")
+        assert _pump(client, side.snapshot) is not None
+        assert side.frame("target") is not None
+
+        km.detach_booster("side_a")
+        assert km.booster_ids() == ("core",)
+        assert side.is_open is False
+        with pytest.raises(KeyError):
+            km.detach_booster("side_a")
+        assert km.vessel("core").is_open is True
+
+
+def test_retarget_at_runtime_rebuilds_frame_and_telemetry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vessel = FakeVessel(name="Booster 1")
+    client = FakeClient([vessel])
+    monkeypatch.setattr("recovery.ksp.connection.krpc.connect", lambda **kw: client)
+
+    with ConnectionManager(telemetry_hz=50.0) as km:
+        handle = km.add_booster("b1", "Booster 1")
+        km.register_target("b1", lon=-74.47, lat=-0.18)
+        km.start()
+        assert _pump(client, handle.snapshot) is not None
+
+        old_frame = handle.frame("target")
+        old_spec = handle.body_spec
+        km.enable_debug()
+        _ = handle.debug
+
+        new_frame = km.retarget("b1", lon=-74.50, lat=-0.20)
+        assert new_frame is not old_frame
+        assert handle.frame("target") is new_frame
+        assert _pump(client, handle.snapshot) is not None
+        assert handle.body_spec is not old_spec
+        # AutoPilot stays aliased to persistent body frame after retarget.
+        handle.controls.apply(
+            target_direction=(0.0, 0.0, 1.0),
+            reference_frame=new_frame,
+        )
+        assert vessel.auto_pilot.reference_frame is vessel.orbit.body.reference_frame
+
