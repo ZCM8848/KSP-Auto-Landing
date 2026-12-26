@@ -819,7 +819,8 @@ class PdgSolver:
                 u_guess=jnp.asarray(u_guess),
                 max_iters=k_cap,
             )
-            jax.block_until_ready(res.X[-1])  # type: ignore[no-untyped-call]
+            block_until_ready: Any = jax.block_until_ready
+            block_until_ready(res.X[-1])
         solve_ms = (time.perf_counter() - t0) * 1000.0
 
         converged = bool(np.asarray(res.converged).item())

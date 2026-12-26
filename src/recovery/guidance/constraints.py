@@ -417,7 +417,7 @@ def _unit_or_up(vector: Sequence[float] | np.ndarray) -> np.ndarray:
     norm = float(np.linalg.norm(arr))
     if norm <= _EPS:
         return _UP.copy()
-    return arr / norm
+    return np.asarray(arr / norm, dtype=float)
 
 
 def clamp_to_cone(direction: np.ndarray, max_tilt_deg: float) -> tuple[np.ndarray, bool]:

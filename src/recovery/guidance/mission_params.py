@@ -438,7 +438,7 @@ def compute_meco_target(
     def _clamp_vxy(v: np.ndarray) -> np.ndarray:
         norm = float(np.linalg.norm(v))
         if norm > v_h_max and norm > 1e-9:
-            return v * (v_h_max / norm)
+            return np.asarray(v * (v_h_max / norm), dtype=float)
         return v
 
     v_xy = _clamp_vxy(delta_xy / t_eff)

@@ -63,7 +63,7 @@ jobs:
           python -m pip install -e ".[dev,scvx]"
 
       - name: Verify OpenSCvx import
-        run: python -c "import openscvx; print(openscvx.__version__)"
+        run: python -c "import importlib.metadata, openscvx; print(importlib.metadata.version('openscvx'))"
 
       - name: OpenSCvx tests (pytest)
         run: python -m pytest -v tests/test_pdg.py tests/test_scvx.py tests/test_grasshopper.py

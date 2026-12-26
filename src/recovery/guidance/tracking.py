@@ -108,7 +108,7 @@ def _unit(vector: np.ndarray) -> np.ndarray:
     norm = float(np.linalg.norm(vector))
     if norm < 1e-9:
         return np.array([0.0, 0.0, 1.0], dtype=float)
-    return vector / norm
+    return np.asarray(vector / norm, dtype=float)
 
 
 def _as_tuple(vector: np.ndarray) -> tuple[float, float, float]:
