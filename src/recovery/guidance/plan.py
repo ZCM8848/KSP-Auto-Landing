@@ -149,18 +149,38 @@ class Plan:
     def state_at(self, t: float) -> tuple[np.ndarray, np.ndarray, float]:
         """Interpolated ``(position, velocity, mass)`` at time *t*.
 
-        Used for warm-starting the next solve and for diagnostics; the control
-        loop itself only needs the thrust.
+        Uses cubic Hermite interpolation for positions (matching both endpoint
+        positions and velocities so coarse FOH nodes have zero parabolic chord
+        sag) and linear interpolation for velocities and masses.
         """
-        pos = self._sample_linear(self.positions, float(t))
-        vel = self._sample_linear(self.velocities, float(t))
-        mass = float(
-            np.interp(
-                float(t),
-                np.asarray(self.times, dtype=float),
-                np.asarray(self.masses, dtype=float),
-            )
+        times = np.asarray(self.times, dtype=float)
+        pos_tbl = np.asarray(self.positions, dtype=float)
+        vel_tbl = np.asarray(self.velocities, dtype=float)
+        mass_tbl = np.asarray(self.masses, dtype=float)
+        tq = float(t)
+        if tq <= times[0]:
+            return pos_tbl[0].copy(), vel_tbl[0].copy(), float(mass_tbl[0])
+        if tq >= times[-1]:
+            return pos_tbl[-1].copy(), vel_tbl[-1].copy(), float(mass_tbl[-1])
+        k = min(max(int(np.searchsorted(times, tq, side="right")) - 1, 0), len(times) - 2)
+        dt = float(times[k + 1] - times[k])
+        if dt <= 1e-12:
+            return pos_tbl[k].copy(), vel_tbl[k].copy(), float(mass_tbl[k])
+        s = (tq - float(times[k])) / dt
+        s2 = s * s
+        s3 = s2 * s
+        h00 = 2.0 * s3 - 3.0 * s2 + 1.0
+        h10 = s3 - 2.0 * s2 + s
+        h01 = -2.0 * s3 + 3.0 * s2
+        h11 = s3 - s2
+        pos = (
+            h00 * pos_tbl[k]
+            + h10 * (dt * vel_tbl[k])
+            + h01 * pos_tbl[k + 1]
+            + h11 * (dt * vel_tbl[k + 1])
         )
+        vel = (1.0 - s) * vel_tbl[k] + s * vel_tbl[k + 1]
+        mass = float((1.0 - s) * mass_tbl[k] + s * mass_tbl[k + 1])
         return pos, vel, mass
 
     def attitude_at(self, t: float) -> np.ndarray | None:

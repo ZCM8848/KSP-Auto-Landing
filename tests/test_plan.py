@@ -75,6 +75,42 @@ def test_state_at_interpolates() -> None:
     assert mass == pytest.approx(900.0)
 
 
+def test_state_at_hermite_exact_for_constant_accel() -> None:
+    """Cubic Hermite position interpolation is exact on constant-accel segments."""
+    p0 = np.array([10.0, -20.0, 1000.0])
+    v0 = np.array([-5.0, 3.0, -100.0])
+    a = np.array([1.2, -0.8, 8.0])
+    dt = 2.0
+    times = np.array([0.0, dt])
+    positions = np.array([p0, p0 + v0 * dt + 0.5 * a * dt * dt])
+    velocities = np.array([v0, v0 + a * dt])
+    masses = np.array([1000.0, 960.0])
+    thrusts = np.zeros((2, 3))
+    plan = Plan(
+        t0_ut=0.0,
+        times=times,
+        positions=positions,
+        velocities=velocities,
+        masses=masses,
+        thrusts=thrusts,
+    )
+    for t in (0.25, 0.5, 1.0, 1.5):
+        pos, vel, mass = plan.state_at(t)
+        assert pos == pytest.approx(p0 + v0 * t + 0.5 * a * t * t, abs=1e-9)
+        assert vel == pytest.approx(v0 + a * t, abs=1e-9)
+        assert mass == pytest.approx(1000.0 - 20.0 * t, abs=1e-9)
+
+    p_lo, v_lo, m_lo = plan.state_at(-0.5)
+    assert p_lo == pytest.approx(positions[0], abs=1e-9)
+    assert v_lo == pytest.approx(velocities[0], abs=1e-9)
+    assert m_lo == pytest.approx(masses[0], abs=1e-9)
+
+    p_hi, v_hi, m_hi = plan.state_at(3.0)
+    assert p_hi == pytest.approx(positions[1], abs=1e-9)
+    assert v_hi == pytest.approx(velocities[1], abs=1e-9)
+    assert m_hi == pytest.approx(masses[1], abs=1e-9)
+
+
 def test_executor_reconstructs_throttle_and_nose() -> None:
     """Throttle is |T|/available_thrust and the nose is the thrust direction."""
     thrusts = np.array([[0.0, 0.0, 150.0], [0.0, 0.0, 150.0], [0.0, 0.0, 150.0]])

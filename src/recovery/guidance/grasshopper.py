@@ -45,6 +45,7 @@ from .vtvl_controllers import (
     available_thrust_of,
     clamp_angle_to_ref,
     coast_aero_nose,
+    compute_braking_floor_accel,
 )
 
 # Backwards-compatible internal aliases used by tests and diagnostics
@@ -52,6 +53,7 @@ _derive_mission_params = derive_mission_params
 _coast_aero_nose = coast_aero_nose
 
 _UP = np.array([0.0, 0.0, 1.0], dtype=float)
+_G0 = 9.80665
 
 __all__ = [
     "DerivedMissionParams",
@@ -1365,26 +1367,33 @@ class GrasshopperMission:
 
         eff_thr_d = self._effective_available_thrust(state)
         if self._active_plan is not None:
-            min_accel_z: float | None = None
-            if float(vel[2]) < -self._derived.v_gate and h_agl > self._derived.h_gate:
-                v_dn = -float(vel[2])
-                a_req_stop = max(
-                    v_dn * v_dn - self._derived.v_gate * self._derived.v_gate, 0.0
-                ) / (2.0 * max(h_agl - self._derived.h_gate, 1.0))
-                _, u_hi_plan = self._config.propulsion.planning_bounds(
-                    self._config.throttle_margin
-                )
-                g_cur = self._derived.capabilities.gravity
-                a_brake_plan_now = max(
-                    u_hi_plan
-                    * eff_thr_d
-                    / max(float(state.mass), 1.0)
-                    * math.cos(math.radians(self._derived.plan_max_tilt_deg))
-                    - g_cur,
-                    0.5,
-                )
-                if a_req_stop >= 0.80 * a_brake_plan_now:
-                    min_accel_z = g_cur + 1.08 * a_req_stop
+            _, u_hi_plan = self._config.propulsion.planning_bounds(
+                self._config.throttle_margin
+            )
+            isp_now = float(state.specific_impulse)
+            ve_now = isp_now * _G0 if isp_now > 1.0 else caps_d.exhaust_velocity
+            tau_cbf = max(
+                4.0 * caps_d.tau_thr,
+                2.0 * caps_d.tau_att,
+                2.0 * self._config.replan_period,
+            )
+            dry_m = (
+                float(state.dry_mass) if float(state.dry_mass) > 0.0 else caps_d.dry_mass
+            )
+            min_accel_z = compute_braking_floor_accel(
+                h_agl=h_agl,
+                vz=float(vel[2]),
+                mass=float(state.mass),
+                dry_mass=dry_m,
+                available_thrust=eff_thr_d,
+                exhaust_velocity=ve_now,
+                gravity=caps_d.gravity,
+                h_gate=self._derived.h_gate,
+                v_gate=self._derived.v_gate,
+                u_hi_plan=u_hi_plan,
+                plan_max_tilt_deg=self._derived.plan_max_tilt_deg,
+                tau_cbf=tau_cbf,
+            )
             rem_est = max(
                 self._active_plan.duration - max(now_ut - self._active_plan.t0_ut, 0.0), 0.0
             )

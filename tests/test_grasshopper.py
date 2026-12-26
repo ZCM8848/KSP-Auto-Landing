@@ -1229,3 +1229,233 @@ def test_terminal_center_engine_torque_scaling_standup_and_com_shift() -> None:
         assert not cmd_c1.engine_lit
     finally:
         mission.close()
+
+
+def test_cbf_braking_floor_smooth_and_chatter_free() -> None:
+    """Tsiolkovsky CBF braking floor is continuous and eliminates PD throttle chatter."""
+    from recovery.guidance.vtvl_controllers import compute_braking_floor_accel
+
+    # 1. Continuity & monotonicity across a_req / a_brake_cap in [0.5, 1.2].
+    h_agl = 1200.0
+    h_gate = 12.0
+    v_gate = 5.0
+    g = 9.80665
+    avail = NEW_SHEPARD_VTVL.avail_thrust
+    mass = 70000.0
+    dry_mass = NEW_SHEPARD_VTVL.dry_mass
+    ve = NEW_SHEPARD_VTVL.isp * G0
+    u_hi = 0.90
+    tilt_deg = 12.0
+    tau_cbf = 0.85
+
+    a_brk_inst = u_hi * avail / mass * math.cos(math.radians(tilt_deg)) - g
+    vals: list[float] = []
+    for ratio in np.linspace(0.5, 1.2, 1401):
+        a_req = float(ratio) * a_brk_inst
+        v_dn = math.sqrt(v_gate * v_gate + 2.0 * a_req * (h_agl - h_gate))
+        out = compute_braking_floor_accel(
+            h_agl=h_agl,
+            vz=-v_dn,
+            mass=mass,
+            dry_mass=dry_mass,
+            available_thrust=avail,
+            exhaust_velocity=ve,
+            gravity=g,
+            h_gate=h_gate,
+            v_gate=v_gate,
+            u_hi_plan=u_hi,
+            plan_max_tilt_deg=tilt_deg,
+            tau_cbf=tau_cbf,
+        )
+        assert out is not None
+        vals.append(out)
+    diffs = np.diff(vals)
+    assert float(np.min(diffs)) > 0.0, "CBF braking floor must increase monotonically with |vz|"
+    assert float(np.max(diffs)) < 0.2, (
+        f"unexpected discontinuity in CBF floor: max diff={np.max(diffs):.3f}"
+    )
+    assert float(np.max(np.abs(np.diff(diffs)))) < 0.01, (
+        f"unexpected kink in CBF floor: max d2={np.max(np.abs(np.diff(diffs))):.4f}"
+    )
+
+    def _replay_pd(
+        veh: VehicleSpec,
+        pos0: list[float],
+        vel0: list[float],
+        mass0: float,
+        *,
+        freeze_replan: bool,
+    ) -> tuple[str, float, float, int, float]:
+        cfg = GrasshopperConfig(
+            mode=HopMode.COAST_RELIGHT,
+            hop_altitude=10000.0,
+            divert_xy=(0.0, 0.0),
+            propulsion=PropulsionConstraints(
+                min_throttle=veh.min_throttle, max_throttle=veh.max_throttle, max_restarts=1
+            ),
+            envelope=FlightEnvelope(max_tilt_deg=15.0, plan_tilt_margin_deg=2.5),
+            vessel_length=veh.vessel_length,
+        )
+        m = GrasshopperMission(veh.body, veh.drag, config=cfg)
+        try:
+            pad_st = _make_state(
+                veh,
+                0.0,
+                np.array([0.0, 0.0, veh.pad_z]),
+                np.zeros(3),
+                veh.mass,
+                np.array([0.0, 0.0, 1.0]),
+                0.0,
+            )
+            m.start(pad_st)
+            m.wait_planners_idle()
+            assert m.derived is not None
+
+            pos = np.array(pos0, dtype=float)
+            vel = np.array(vel0, dtype=float)
+            cur_mass = float(mass0)
+            nose = np.array([0.0, 0.0, 1.0], dtype=float)
+            thr = 0.45
+            dt = 0.02
+            ut = 100.0
+            st0 = _make_state(veh, ut, pos, vel, cur_mass, nose, thr)
+            m._refresh_gate_for_mass(st0, h_agl=float(pos[2]) - veh.pad_z)  # noqa: SLF001
+            m._phase = HopPhase.POWERED_DESCENT  # noqa: SLF001
+            m._guard.reset(  # noqa: SLF001
+                initial_nose=(0.0, 0.0, 1.0), initial_throttle=thr, engine_lit=True
+            )
+            assert m._descent is not None  # noqa: SLF001
+            m._descent.refresh(  # noqa: SLF001
+                st0,
+                target=m._gate_target,  # noqa: SLF001
+                available_thrust=veh.avail_thrust,
+                use_warm_start=False,
+            )
+            m.wait_planners_idle()
+            if freeze_replan:
+                m._maybe_replan = lambda *a, **kw: None  # type: ignore[method-assign] # noqa: SLF001
+
+            att_lag = m.derived.capabilities.tau_att
+            center = np.asarray(veh.body.body_center, dtype=float)
+            omega = np.asarray(veh.body.omega, dtype=float)
+            thr_q = [thr, thr]
+            tc: list[float] = []
+            for _ in range(3000):
+                st = _make_state(
+                    veh,
+                    ut,
+                    pos,
+                    vel,
+                    cur_mass,
+                    nose,
+                    thr_q[0],
+                    surface_altitude=max(float(pos[2]), 0.0),
+                )
+                cmd = m.step(st, dt=dt)
+                m.wait_planners_idle()
+                if cmd.phase == HopPhase.POWERED_DESCENT:
+                    tc.append(cmd.throttle)
+                thr_q.append(cmd.throttle)
+                thr_eff = thr_q.pop(0)
+                cn = np.asarray(cmd.nose, dtype=float)
+                nose = nose + (dt / max(att_lag, dt)) * (cn - nose)
+                nose /= float(np.linalg.norm(nose))
+                d = pos - center
+                dist = float(np.linalg.norm(d))
+                g_vec = -veh.body.mu * d / (dist**3)
+                rot = -2.0 * np.cross(omega, vel) - np.cross(omega, np.cross(omega, d))
+                drag_a = np.zeros(3, dtype=float)
+                if veh.drag is not None and veh.drag.cd_area is not None:
+                    rho = float(
+                        np.interp(
+                            max(dist - veh.drag.sea_level_radius, 0.0),
+                            veh.drag.density_alts,
+                            veh.drag.density_vals,
+                        )
+                    )
+                    drag_a = (
+                        -0.5
+                        * rho
+                        * veh.drag.cd_area
+                        * float(np.linalg.norm(vel))
+                        * vel
+                        / cur_mass
+                    )
+                acc = g_vec + rot + drag_a + (thr_eff * veh.avail_thrust / cur_mass) * nose
+                pos = pos + dt * vel + 0.5 * dt * dt * acc
+                vel = vel + dt * acc
+                cur_mass = max(
+                    cur_mass - (thr_eff * veh.avail_thrust / (veh.isp * G0)) * dt,
+                    veh.dry_mass,
+                )
+                ut += dt
+                if pos[2] <= veh.pad_z:
+                    pos[2] = veh.pad_z
+                    if vel[2] < 0.0:
+                        break
+                if cmd.done:
+                    break
+
+            swings = 0
+            dir_ = 0
+            cur_v = tc[0]
+            for v in tc[1:]:
+                if dir_ == 0:
+                    if v > cur_v + 0.05:
+                        dir_ = 1
+                        cur_v = v
+                    elif v < cur_v - 0.05:
+                        dir_ = -1
+                        cur_v = v
+                elif dir_ == 1:
+                    if v > cur_v:
+                        cur_v = v
+                    elif v < cur_v - 0.05:
+                        swings += 1
+                        dir_ = -1
+                        cur_v = v
+                else:
+                    if v < cur_v:
+                        cur_v = v
+                    elif v > cur_v + 0.05:
+                        swings += 1
+                        dir_ = 1
+                        cur_v = v
+            tv = sum(abs(tc[i] - tc[i - 1]) for i in range(1, len(tc)))
+            return (
+                m.phase.value,
+                math.hypot(float(pos[0]), float(pos[1])),
+                float(vel[2]),
+                swings,
+                tv,
+            )
+        finally:
+            m.close()
+
+    # 2. 10 km NEW_SHEPARD_VTVL live relight state replay (2-tick throttle delay).
+    phase_ns, miss_ns, vz_ns, sw_ns, tv_ns = _replay_pd(
+        NEW_SHEPARD_VTVL,
+        [171.4, -243.1, 6044.2],
+        [-9.39, 7.86, -270.0],
+        72545.8,
+        freeze_replan=False,
+    )
+    assert phase_ns == HopPhase.TERMINAL_TOUCHDOWN.value
+    assert miss_ns < 1.0
+    assert abs(vz_ns) < 2.0
+    assert sw_ns <= 2, f"expected <= 2 swings >0.05, got {sw_ns}"
+    assert tv_ns < 2.0, f"expected TV < 2.0, got {tv_ns:.3f}"
+
+    # 3. Stale/frozen-plan emergency descent (VTVL_GRIDFIN).
+    phase_gf, miss_gf, vz_gf, sw_gf, tv_gf = _replay_pd(
+        VTVL_GRIDFIN,
+        [0.0, 0.0, 1506.79],
+        [0.0, 0.0, -170.0],
+        20500.0,
+        freeze_replan=True,
+    )
+    assert phase_gf == HopPhase.TERMINAL_TOUCHDOWN.value
+    assert miss_gf < 1.0
+    assert abs(vz_gf) < 2.0
+    assert sw_gf <= 2, f"expected <= 2 swings >0.05 on stale plan, got {sw_gf}"
+    assert tv_gf < 1.5, f"expected TV < 1.5 on stale plan, got {tv_gf:.3f}"

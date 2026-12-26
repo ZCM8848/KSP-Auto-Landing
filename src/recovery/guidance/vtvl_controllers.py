@@ -333,3 +333,61 @@ class DisturbanceObserver:
         tau_dob = max(2.0 * caps.tau_att, 0.5)
         alpha_dob = ut_dt / (tau_dob + ut_dt)
         self._a_dist_hat = (1.0 - alpha_dob) * self._a_dist_hat + alpha_dob * a_res
+
+
+def compute_braking_floor_accel(
+    *,
+    h_agl: float,
+    vz: float,
+    mass: float,
+    dry_mass: float,
+    available_thrust: float,
+    exhaust_velocity: float,
+    gravity: float,
+    h_gate: float,
+    v_gate: float,
+    u_hi_plan: float,
+    plan_max_tilt_deg: float,
+    tau_cbf: float,
+) -> float | None:
+    """Return a continuous Tsiolkovsky-aware CBF minimum vertical thrust acceleration.
+
+    Models the stopping envelope with propellant depletion and applies a smooth
+    control-barrier-function relaxation over time constant ``tau_cbf`` so
+    fuel-optimal powered-descent plans are never intercepted by a discontinuous
+    switching surface while still guaranteeing safe braking on stale plans.
+
+    Returns ``None`` when above the gate velocity threshold (not descending
+    faster than ``v_gate``), at/below ``h_gate``, or with zero available thrust.
+    """
+    if (
+        float(vz) >= -float(v_gate)
+        or float(h_agl) <= float(h_gate)
+        or float(available_thrust) <= 0.0
+    ):
+        return None
+    v_dn = -float(vz)
+    h_g = float(h_gate)
+    v_g = float(v_gate)
+    g = float(gravity)
+    dh = max(float(h_agl) - h_g, max(0.1 * h_g, 0.5))
+    a_req = max(v_dn * v_dn - v_g * v_g, 0.0) / (2.0 * dh)
+    t_stop = 2.0 * dh / max(v_dn + v_g, 1.0)
+    dv_stop = max(v_dn - v_g, 0.0) + g * t_stop
+    m_now = max(float(mass), 1.0)
+    m_dry = max(float(dry_mass), 1.0)
+    ve = max(float(exhaust_velocity), 500.0)
+    m_end = min(max(m_now * math.exp(-dv_stop / ve), m_dry), m_now)
+    m_eff = 0.5 * (m_now + m_end)
+    a_brake_cap = max(
+        float(u_hi_plan)
+        * float(available_thrust)
+        / m_eff
+        * math.cos(math.radians(float(plan_max_tilt_deg)))
+        - g,
+        0.05 * g,
+    )
+    tau = max(float(tau_cbf), 0.1)
+    a_net_min = a_req - (dh / (tau * max(v_dn, 1e-3))) * (a_brake_cap - a_req)
+    return g + a_net_min
+
