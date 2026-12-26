@@ -7,14 +7,24 @@ high-frequency control loops.
 
 from __future__ import annotations
 
+import logging
 from math import sqrt
 from typing import Any
 
 from ..perf import PROFILER
+from .exceptions import InvalidState
+from .reference_frames import DirectionTransform
+
+logger = logging.getLogger(__name__)
 
 Vec3 = tuple[float, float, float]
 
 _MISSING = object()
+
+
+def _is_destroyed_object_error(exc: BaseException) -> bool:
+    """Return True when *exc* is kRPC's ``ObjectDestroyedException``."""
+    return type(exc).__name__ == "ObjectDestroyedException"
 
 
 class VesselControls:
@@ -50,6 +60,7 @@ class VesselControls:
         self._auto_pilot = vessel.auto_pilot
         self._last_ref_frame: Any = None
         self._ap_engaged: bool | None = None
+        self._frame_aliases: list[tuple[Any, Any, DirectionTransform]] = []
         # Last raw values written through this gateway.  Re-issuing an
         # unchanged kRPC control write costs a full server round-trip (the
         # throttle alone measured ~8 ms per frame in the aero phase), so
@@ -64,6 +75,30 @@ class VesselControls:
         setattr(target, attr, value)
         self._written[key] = value
 
+    def register_frame_alias(
+        self,
+        source_frame: Any,
+        backing_frame: Any,
+        transform: DirectionTransform,
+    ) -> None:
+        """Map a client-created *source_frame* onto a persistent *backing_frame*.
+
+        AutoPilot commands expressed in *source_frame* are rotated locally into
+        *backing_frame* so ``auto_pilot.reference_frame`` is never left pointing
+        at a client-owned frame that kRPC destroys on disconnect.
+        """
+        for idx, (src, _, _) in enumerate(self._frame_aliases):
+            if src == source_frame:
+                self._frame_aliases[idx] = (source_frame, backing_frame, transform)
+                return
+        self._frame_aliases.append((source_frame, backing_frame, transform))
+
+    def _resolve_frame(self, reference_frame: Any) -> tuple[Any, DirectionTransform | None]:
+        for src, backing, transform in self._frame_aliases:
+            if src == reference_frame:
+                return backing, transform
+        return reference_frame, None
+
     def clear_cache(self) -> None:
         """Forget every remembered control write.
 
@@ -73,6 +108,7 @@ class VesselControls:
         re-asserting safety-critical switches such as RCS/SAS/legs.
         """
         self._written.clear()
+        self._last_ref_frame = None
         self._ap_engaged = None
 
     @property
@@ -314,6 +350,38 @@ class VesselControls:
                     reference_frame=reference_frame,
                 )
 
+    def _set_reference_frame(self, reference_frame: Any) -> None:
+        try:
+            self._auto_pilot.reference_frame = reference_frame
+        except Exception as exc:
+            if not _is_destroyed_object_error(exc):
+                raise
+            reset = getattr(self._auto_pilot, "reset", None)
+            if callable(reset):
+                try:
+                    reset()
+                    self._written.clear()
+                    self._ap_engaged = False
+                    self._auto_pilot.reference_frame = reference_frame
+                except Exception as reset_exc:
+                    if not _is_destroyed_object_error(reset_exc):
+                        raise
+                    raise InvalidState(
+                        "vessel AutoPilot holds a destroyed reference frame from a prior "
+                        "kRPC session that cannot be cleared remotely in kRPC 0.8; "
+                        "quickload or reload the flight scene to reset the vessel"
+                    ) from reset_exc
+            else:
+                raise InvalidState(
+                    "vessel AutoPilot holds a destroyed reference frame from a prior "
+                    "kRPC session; quickload or reload the flight scene to reset the vessel"
+                ) from exc
+        self._last_ref_frame = reference_frame
+        # Changing reference_frame re-interprets stored target vectors in kRPC,
+        # so invalidate cached attitude targets to guarantee fresh writes.
+        for key in ("target_direction", "up_reference", "target_roll"):
+            self._written.pop(key, None)
+
     def _point_at(
         self,
         direction: Vec3,
@@ -324,23 +392,29 @@ class VesselControls:
     ) -> None:
         if reference_frame is None:
             raise ValueError("reference_frame is required when commanding target_direction")
+        norm = sqrt(sum(component * component for component in direction))
+        if norm == 0:
+            raise ValueError("target_direction must be non-zero")
+        unit_dir: Vec3 = (direction[0] / norm, direction[1] / norm, direction[2] / norm)
+        backing_frame, transform = self._resolve_frame(reference_frame)
+        if transform is not None:
+            unit_dir = transform(unit_dir)
+            up_vec: Vec3 | None = (
+                None if up is None else transform((float(up[0]), float(up[1]), float(up[2])))
+            )
+        else:
+            up_vec = None if up is None else (float(up[0]), float(up[1]), float(up[2]))
         # kRPC remote objects compare by server object id via ``__eq__`` (each
         # attribute access returns a fresh proxy), so ``!=`` — not ``is`` — is
         # required to detect an actual reference-frame change.
         with PROFILER.section("ctl.refframe"):
-            if reference_frame != self._last_ref_frame:
-                self._auto_pilot.reference_frame = reference_frame  # RPC — only on frame change
-                self._last_ref_frame = reference_frame
-        norm = sqrt(sum(component * component for component in direction))
-        if norm == 0:
-            raise ValueError("target_direction must be non-zero")
-        unit_dir = tuple(component / norm for component in direction)
-        with PROFILER.section("ctl.dir"):
-            self._cached_attr("target_direction", unit_dir, self._auto_pilot, "target_direction")
-        if up is not None:
-            up_vec = tuple(up)
+            if backing_frame != self._last_ref_frame:
+                self._set_reference_frame(backing_frame)
+        if up_vec is not None:
             with PROFILER.section("ctl.up"):
                 self._cached_attr("up_reference", up_vec, self._auto_pilot, "up_reference")
+        with PROFILER.section("ctl.dir"):
+            self._cached_attr("target_direction", unit_dir, self._auto_pilot, "target_direction")
         if roll_angle is not None:
             roll_val = float(roll_angle)
             with PROFILER.section("ctl.roll"):
@@ -409,6 +483,21 @@ class VesselControls:
         self.clear_cache()
 
     # -- emergency ----------------------------------------------------------
+
+    def reset_auto_pilot(self) -> None:
+        """Reset kRPC AutoPilot state and detach from any client-owned frame."""
+        reset = getattr(self._auto_pilot, "reset", None)
+        if callable(reset):
+            reset()
+        else:
+            self.disengage_auto_pilot()
+            if self._last_ref_frame is not None:
+                surface_frame = getattr(self._vessel, "surface_reference_frame", None)
+                if surface_frame is not None and self._last_ref_frame != surface_frame:
+                    self._auto_pilot.reference_frame = surface_frame
+        self._written.clear()
+        self._last_ref_frame = None
+        self._ap_engaged = False
 
     def cut_thrust(self) -> None:
         """Emergency stop: zero throttle, raw sticks, and disengage the AutoPilot.

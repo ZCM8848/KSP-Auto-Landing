@@ -101,9 +101,17 @@ class Telemetry:
             self._thread = None
             if thread.is_alive():
                 return
-        for _, stream in self._streams:
-            stream.remove()
-        self._streams.clear()
+        try:
+            for name, stream in self._streams:
+                try:
+                    stream.remove()
+                except Exception:
+                    logger.warning(
+                        "failed to remove telemetry stream %r during stop", name,
+                        exc_info=True,
+                    )
+        finally:
+            self._streams.clear()
 
     def get(self) -> FlightState | None:
         """Return the latest snapshot, or ``None`` before the first frame."""

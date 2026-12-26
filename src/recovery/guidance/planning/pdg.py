@@ -594,6 +594,10 @@ class PdgSolver:
     def _ensure_compiled(self) -> _TemplateEntry:
         return _get_template(self._config)
 
+    def warmup(self) -> None:
+        """Compile or load the cached OpenSCvx/JAX OCP template (idempotent)."""
+        self._ensure_compiled()
+
     def solve(
         self,
         state: FlightState,
@@ -748,8 +752,11 @@ class PdgSolver:
         u_guess = entry.default_u_guess.copy()
         if previous is not None and previous.duration > 0.5:
             elapsed = max(0.0, float(state.ut) - float(previous.t0_ut))
-            rem = max(previous.duration - elapsed, 0.5)
-            tf_nd = float(np.clip(rem / t_ref, _TIME_ND_MIN + 0.01, _TIME_ND_MAX - 0.5))
+            rem = (
+                tf_guess_eff_s
+                if (tf_hint is not None and math.isfinite(tf_hint) and tf_hint > 0.5)
+                else max(previous.duration - elapsed, 0.5)
+            )
             ts = np.linspace(elapsed, elapsed + rem, n_nodes)
             pk, vk, mk = previous.sample_states(ts)
             tk = previous.sample_thrusts(ts)

@@ -375,6 +375,13 @@ class VerticalLandingMode:
         if self._runtime is not None:
             self._runtime.planner.stop()
 
+    def warmup(self) -> None:
+        """Warm up the descent planner if it exposes a ``warmup()`` hook."""
+        rt = self._require_runtime()
+        warmup_fn = getattr(rt.planner, "warmup", None)
+        if callable(warmup_fn):
+            warmup_fn()
+
     def wait_idle(self, timeout: float = 5.0) -> bool:
         """Wait for any pending/active descent solve to complete."""
         if self._runtime is None:
@@ -420,9 +427,12 @@ class VerticalLandingMode:
         state_eff = self._engine_policy.state_for_derivation(state)
         if self._config.default_h_ref_for_mass is not None:
             cap_h = float(self._config.default_h_ref_for_mass)
-            h_ref: float | None = (
-                min(max(float(h_agl), 0.0), cap_h) if h_agl is not None else None
+            raw_h = (
+                float(h_agl)
+                if h_agl is not None
+                else float(state.position.z) - float(rt.pad_pos[2])
             )
+            h_ref: float | None = min(max(raw_h, 0.0), cap_h)
         else:
             h_ref = (
                 max(float(h_agl), 0.0)
@@ -1057,7 +1067,7 @@ class VerticalLandingMode:
             nose=nose,
             engine_lit=engine_lit,
             tilt_limit_deg=tilt_limit,
-            active_plan=rt.active_plan,
+            active_plan=None,
             desired_position=des_p,
             desired_velocity=des_v,
             legs=self._update_legs(rt, h_agl, float(vel[2]), now_ut),
@@ -1084,7 +1094,7 @@ class VerticalLandingMode:
             nose=(0.0, 0.0, 1.0),
             engine_lit=False,
             tilt_limit_deg=self._config.tuning.envelope.terminal_max_tilt_deg,
-            active_plan=rt.active_plan,
+            active_plan=None,
             legs=self._update_legs(rt, h_agl, vz, now_ut),
             brakes=self._brakes_cmd,
             center_engine_only=self._engine_policy.center_engine_only,
@@ -1129,7 +1139,7 @@ class VerticalLandingMode:
                 nose=(0.0, 0.0, 1.0),
                 engine_lit=False,
                 tilt_limit_deg=self._config.tuning.envelope.terminal_max_tilt_deg,
-                active_plan=rt.active_plan,
+                active_plan=None,
                 legs=self._update_legs(rt, h_agl, float(vel[2]), now_ut),
                 brakes=self._brakes_cmd,
                 center_engine_only=self._engine_policy.center_engine_only,

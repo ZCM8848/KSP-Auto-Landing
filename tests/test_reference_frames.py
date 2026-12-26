@@ -1,6 +1,12 @@
 from math import cos, radians, sin
 
-from recovery.ksp.reference_frames import create_target_reference_frame
+import pytest
+
+from recovery.ksp.reference_frames import (
+    DirectionTransform,
+    create_target_reference_frame,
+    sample_direction_transform,
+)
 from tests.fakes import FakeBody, FakeReferenceFrame, FakeSpaceCenter
 
 
@@ -29,3 +35,26 @@ def test_reference_frame_above_sea_level() -> None:
     calls = FakeReferenceFrame.calls
     assert calls[2][0] == (600050.0, 0.0, 0.0)
     assert frame == "frame-5"
+
+
+def test_direction_transform_and_sampling() -> None:
+    # 90-degree rotation around Z: x -> y, y -> -x, z -> z
+    mapping = {
+        (1.0, 0.0, 0.0): (0.0, 1.0, 0.0),
+        (0.0, 1.0, 0.0): (-1.0, 0.0, 0.0),
+        (0.0, 0.0, 1.0): (0.0, 0.0, 1.0),
+    }
+
+    class _RotSpaceCenter:
+        def transform_direction(
+            self,
+            vec: tuple[float, float, float],
+            from_: object,
+            to: object,
+        ) -> tuple[float, float, float]:
+            del from_, to
+            return mapping[vec]
+
+    xform = sample_direction_transform(_RotSpaceCenter(), object(), object())
+    assert isinstance(xform, DirectionTransform)
+    assert xform((2.0, 3.0, -4.0)) == pytest.approx((-3.0, 2.0, -4.0))

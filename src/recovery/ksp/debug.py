@@ -7,6 +7,7 @@ per-connection objects) using the same math as the control side.
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Sequence
 from typing import Any
@@ -17,6 +18,8 @@ import numpy as np
 from .connection import connect_krpc
 from .exceptions import TargetNotRegistered, VesselNotFound
 from .reference_frames import create_target_reference_frame
+
+logger = logging.getLogger(__name__)
 
 Vec3 = tuple[float, float, float]
 RGB = tuple[float, float, float]
@@ -589,5 +592,7 @@ class AsyncDebugDrawer:
                             thickness=0.25,
                         )
                     self._last_trail_pt = pt
-            except Exception:
+            except Exception as exc:
+                if not self._stop:
+                    logger.warning("debug drawing thread stopped after error: %s", exc)
                 return

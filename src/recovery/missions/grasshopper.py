@@ -208,6 +208,26 @@ class GrasshopperMission:
         """Return the latest descent trajectory plan, if available."""
         return None if self._runtime is None else self._runtime.landing.latest_plan()
 
+    def warmup(self) -> None:
+        """Warm up both ascent and descent planners if supported."""
+        rt = self._require_runtime()
+        warmup_fn = getattr(rt.ascent, "warmup", None)
+        if callable(warmup_fn):
+            warmup_fn()
+        rt.landing.warmup()
+
+    def refresh_ascent(self, state: FlightState) -> None:
+        """Queue a fresh ascent solve from *state* and sync the replan clock."""
+        rt = self._require_runtime()
+        rt.ascent.refresh(
+            state,
+            target=rt.ascent_target,
+            available_thrust=self._engine_policy.effective_available_thrust(state),
+        )
+        now_ut = float(state.ut)
+        self._replan_policy.mark_replanned(now_ut)
+        rt.prev_ut = now_ut
+
     def wait_planners_idle(self, timeout: float = 5.0) -> None:
         """Wait until both background planners finish any pending/active solve."""
         rt = self._runtime
@@ -256,7 +276,7 @@ class GrasshopperMission:
             name="pdg-ascent",
         )
 
-    def start(self, initial_state: FlightState) -> None:
+    def start(self, initial_state: FlightState, *, plan_ascent: bool = True) -> None:
         """Capture launchpad reference, derive physics params, start planners."""
         self.close()
 
@@ -322,7 +342,8 @@ class GrasshopperMission:
         self._guard.reset(initial_nose=(0.0, 0.0, 1.0), initial_throttle=0.0, engine_lit=False)
         ascent.reset()
         ascent.start()
-        ascent.refresh(initial_state, target=ascent_target)
+        if plan_ascent:
+            ascent.refresh(initial_state, target=ascent_target)
 
         self._runtime = _MissionRuntime(
             derived=derived,
@@ -613,7 +634,7 @@ class GrasshopperMission:
         elif self._phase in (HopPhase.COMPLETE, HopPhase.ABORT):
             self._brakes_cmd = True
             out.tilt_override = self._config.envelope.terminal_max_tilt_deg
-            out.active_plan = rt.landing.active_plan
+            out.active_plan = None
 
         self._record_lit_transition(out.engine_lit)
         guarded = self._guard.apply(

@@ -264,3 +264,71 @@ def test_connect_krpc_v08_and_legacy_signatures() -> None:
             "stream_port": 50001,
         },
     ]
+
+
+def test_register_target_aliases_autopilot_to_body_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vessel = FakeVessel(name="Booster 1")
+    client = FakeClient([vessel])
+    monkeypatch.setattr("recovery.ksp.connection.krpc.connect", lambda **kw: client)
+    with ConnectionManager() as km:
+        handle = km.add_booster("b1", "Booster 1")
+        km.register_target("b1", lon=-74.47, lat=-0.18)
+        target_frame = km.frame("b1", "target")
+        handle.controls.apply(
+            target_direction=(0.0, 0.0, 1.0),
+            up=(1.0, 0.0, 0.0),
+            roll_angle=0.0,
+            reference_frame=target_frame,
+        )
+        # AutoPilot must bind to persistent body.reference_frame, not target_frame.
+        assert vessel.auto_pilot.reference_frame is vessel.orbit.body.reference_frame
+        assert vessel.auto_pilot.reference_frame is not target_frame
+
+
+def test_close_resets_autopilot_and_handles_stream_remove_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import atexit
+
+    vessel = FakeVessel(name="Booster 1")
+    reset_calls = 0
+
+    def _reset() -> None:
+        nonlocal reset_calls
+        reset_calls += 1
+        vessel.auto_pilot.engaged = False
+        vessel.auto_pilot.reference_frame = None
+
+    vessel.auto_pilot.reset = _reset  # type: ignore[attr-defined]
+    client = FakeClient([vessel])
+    monkeypatch.setattr("recovery.ksp.connection.krpc.connect", lambda **kw: client)
+
+    unregistered: list[object] = []
+    real_unregister = atexit.unregister
+
+    def _spy_unregister(fn: object) -> None:
+        unregistered.append(fn)
+        real_unregister(fn)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(atexit, "unregister", _spy_unregister)
+
+    km = ConnectionManager()
+    handle = km.add_booster("b1", "Booster 1")
+    km.register_target("b1", lon=-74.47, lat=-0.18)
+    km.start()
+    handle.controls.apply(
+        target_direction=(0.0, 0.0, 1.0),
+        reference_frame=km.frame("b1", "target"),
+    )
+
+    def _bad_remove() -> None:
+        raise RuntimeError("stream already removed")
+
+    client.streams[0].remove = _bad_remove  # type: ignore[method-assign]
+    km.close()
+
+    assert reset_calls == 1
+    assert client.closed is True
+    assert km.close in unregistered

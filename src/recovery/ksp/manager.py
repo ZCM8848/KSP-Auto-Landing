@@ -149,6 +149,7 @@ class ConnectionManager:
             debug = self._debug
             self._debug = None
             self._started = False
+        atexit.unregister(self.close)
         for handle in handles:
             handle.close()
         if debug is not None:

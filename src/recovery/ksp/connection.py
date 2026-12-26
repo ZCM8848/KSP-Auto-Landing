@@ -20,7 +20,7 @@ from .exceptions import (
     VesselNotFound,
     VesselNotResolved,
 )
-from .reference_frames import create_target_reference_frame
+from .reference_frames import create_target_reference_frame, sample_direction_transform
 from .telemetry import Telemetry
 
 logger = logging.getLogger(__name__)
@@ -173,6 +173,14 @@ class KspConnection:
             self._target_frame = create_target_reference_frame(
                 self._client.space_center, body, lon, lat
             )
+            if self._controls is not None:
+                backing_frame = body.reference_frame
+                transform = sample_direction_transform(
+                    self._client.space_center, self._target_frame, backing_frame
+                )
+                self._controls.register_frame_alias(
+                    self._target_frame, backing_frame, transform
+                )
 
     def start(self) -> None:
         """Register kRPC streams and launch the telemetry background thread.
@@ -248,21 +256,37 @@ class KspConnection:
             if self._closed:
                 return
             self._closed = True
-            if self._controls is not None:
-                try:
-                    self._controls.cut_thrust()
-                except Exception:
-                    # ``close`` must stay idempotent (it runs from ``atexit``
-                    # and the context-manager exit, often after the connection
-                    # has already died), so a failed cut_thrust is swallowed;
-                    # but it is logged so a safety-critical zero-throttle
-                    # failure is never silently lost.
-                    logger.warning(
-                        "cut_thrust failed during close of %r", self._name,
-                        exc_info=True,
-                    )
-            if self._telemetry is not None:
-                self._telemetry.stop()
-                self._telemetry = None
-            self._client.close()
-            self._started = False
+            try:
+                if self._controls is not None:
+                    try:
+                        self._controls.cut_thrust()
+                    except Exception:
+                        # ``close`` must stay idempotent (it runs from ``atexit``
+                        # and the context-manager exit, often after the connection
+                        # has already died), so a failed cut_thrust is swallowed;
+                        # but it is logged so a safety-critical zero-throttle
+                        # failure is never silently lost.
+                        logger.warning(
+                            "cut_thrust failed during close of %r", self._name,
+                            exc_info=True,
+                        )
+                    try:
+                        self._controls.reset_auto_pilot()
+                    except Exception:
+                        logger.warning(
+                            "reset_auto_pilot failed during close of %r", self._name,
+                            exc_info=True,
+                        )
+                if self._telemetry is not None:
+                    try:
+                        self._telemetry.stop()
+                    except Exception:
+                        logger.warning(
+                            "telemetry stop failed during close of %r", self._name,
+                            exc_info=True,
+                        )
+                    finally:
+                        self._telemetry = None
+            finally:
+                self._client.close()
+                self._started = False

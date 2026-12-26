@@ -200,6 +200,18 @@ class PdgSolveService:
         for thread in threads:
             thread.join(timeout=2.0)
 
+    def warmup(self, booster_id: str | None = None) -> None:
+        """Warm up registered solver(s) outside the service lock."""
+        with self._cond:
+            if booster_id is not None:
+                solvers = [self._require_slot(booster_id).solver]
+            else:
+                solvers = [slot.solver for slot in self._slots.values()]
+        for solver in solvers:
+            warmup_fn = getattr(solver, "warmup", None)
+            if callable(warmup_fn):
+                warmup_fn()
+
     def reset(self, booster_id: str | None = None) -> None:
         """Discard pending requests, cached solutions, and errors.
 
@@ -435,6 +447,10 @@ class PdgPlanner:
     def stop(self) -> None:
         """Stop the background solver thread cleanly."""
         self._service.stop()
+
+    def warmup(self) -> None:
+        """Warm up the underlying solver if it exposes a ``warmup()`` hook."""
+        self._service.warmup(self._BOOSTER_ID)
 
     def reset(self) -> None:
         """Discard any pending request, cached solution, and error status."""

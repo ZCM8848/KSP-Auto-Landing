@@ -409,5 +409,15 @@ def test_rtrs_offset_and_moving_recovery_ship_targeting() -> None:
         mode.enter(LandingStage.TERMINAL_TOUCHDOWN, st_deck)
         cmd_deck = mode.step(st_deck)
         assert cmd_deck.desired_position == pytest.approx(new_ship_pos)
+        assert cmd_deck.active_plan is None
         # Positive +5 m x-error relative to deck commands negative -x tilt back onto deck.
         assert cmd_deck.nose[0] < 0.0
+
+        # Settle and complete stages also clear active_plan on emitted commands.
+        mode.enter(LandingStage.SETTLE, st_deck)
+        cmd_settle = mode.step(st_deck)
+        assert cmd_settle.active_plan is None
+        st_complete = replace(st_deck, ut=90.0 + cfg.settle_duration + 0.1)
+        cmd_done = mode.step(st_complete)
+        assert cmd_done.status == ModeStatus.COMPLETE
+        assert cmd_done.active_plan is None

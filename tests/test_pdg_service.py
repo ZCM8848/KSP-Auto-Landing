@@ -219,3 +219,32 @@ def test_service_unregister_stops_future_access() -> None:
     with pytest.raises(KeyError):
         svc.unregister("x")
     time.sleep(0.0)
+
+
+def test_service_and_planner_warmup() -> None:
+    class _WarmSolver(_FakeSolver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.warm_calls = 0
+
+        def warmup(self) -> None:
+            self.warm_calls += 1
+
+    warm = _WarmSolver()
+    plain = _FakeSolver()
+    with PdgSolveService(workers=1) as svc:
+        svc.register("warm", warm)
+        svc.register("plain", plain)
+        svc.warmup("warm")
+        assert warm.warm_calls == 1
+        svc.warmup()
+        assert warm.warm_calls == 2
+
+    warm_p = _WarmSolver()
+    with PdgPlanner(warm_p) as planner:
+        planner.warmup()
+    assert warm_p.warm_calls == 1
+
+    plain_p = _FakeSolver()
+    with PdgPlanner(plain_p) as planner_plain:
+        planner_plain.warmup()

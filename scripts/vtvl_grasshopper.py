@@ -164,7 +164,7 @@ class _FlightStats:
     max_cmd_tilt: float = 0.0
     max_body_tilt: float = 0.0
     max_ang_rate: float = 0.0
-    _lit_since_wall: float | None = None
+    _lit_since_ut: float | None = None
     _td_recorded: bool = False
 
     def record_tick(
@@ -177,7 +177,7 @@ class _FlightStats:
         vh: float,
         body_tilt: float,
         ang_rate: float,
-        now_wall: float,
+        now_ut: float,
         prop: PropulsionConstraints,
         env: FlightEnvelope,
     ) -> None:
@@ -200,13 +200,13 @@ class _FlightStats:
                 or cmd.throttle > prop.max_throttle + 1e-6
             ):
                 self.cmd_thr_violations += 1
-            if self._lit_since_wall is None:
-                self._lit_since_wall = now_wall
-            elif now_wall - self._lit_since_wall > (0.5 / prop.max_throttle_rate):
+            if self._lit_since_ut is None:
+                self._lit_since_ut = now_ut
+            elif now_ut - self._lit_since_ut > (0.5 / prop.max_throttle_rate):
                 self.min_meas_thr = min(self.min_meas_thr, float(state.throttle))
                 self.max_meas_thr = max(self.max_meas_thr, float(state.throttle))
         else:
-            self._lit_since_wall = None
+            self._lit_since_ut = None
 
         if not self._td_recorded and cmd.phase == HopPhase.SETTLE:
             self._td_recorded = True
@@ -561,7 +561,7 @@ def main(argv: list[str] | None = None) -> int:
             debug_cm as drawer,
             GrasshopperMission(body_spec, drag_spec, config=cfg) as mission,
         ):
-            mission.start(s_armed)
+            mission.start(s_armed, plan_ascent=False)
             derived = mission.derived
             if derived is None:
                 raise RuntimeError("mission did not initialize derived parameters")
@@ -581,13 +581,16 @@ def main(argv: list[str] | None = None) -> int:
                 f"a_term={t.a_term:.2f}m/s^2 flare={t.h_flare:.1f}m "
                 f"meco={derived.meco_h_agl:.1f}m timeout={max_flight_s:.0f}s"
             )
-            deadline = time.monotonic() + 1.0
-            while mission.latest_ascent_plan() is None and time.monotonic() < deadline:
-                time.sleep(0.01)
+            print("Warming up OpenSCvx PDG solvers...", flush=True)
+            mission.warmup()
+            s_launch = _wait_for_snapshot(b)
+            mission.refresh_ascent(s_launch)
+            mission.wait_planners_idle(timeout=10.0)
 
             pad_z = float(mission.landing_target.position[2])
             pacer = FramePacer(hz=args.hz)
-            t0_wall = time.monotonic()
+            t0_ut = float(s_launch.ut)
+            last_step_ut: float | None = None
             last_log_wall = -1.0
             last_plan_draw_wall = -1.0
             last_trail_wall = -1.0
@@ -597,7 +600,7 @@ def main(argv: list[str] | None = None) -> int:
             stats = _FlightStats(
                 initial_parts=initial_parts,
                 final_parts=initial_parts,
-                final_situation=s_armed.situation.value,
+                final_situation=s_launch.situation.value,
             )
 
             print(
@@ -610,18 +613,22 @@ def main(argv: list[str] | None = None) -> int:
                 while True:
                     pacer.tick()
                     now_wall = time.monotonic()
-                    t_elapsed = now_wall - t0_wall
-                    if t_elapsed > max_flight_s:
-                        raise RuntimeError(
-                            f"safety timeout exceeded ({max_flight_s:.0f} s) "
-                            f"in phase {mission.phase.value}"
-                        )
                     tel_err = b.telemetry_error
                     if tel_err is not None:
                         raise RuntimeError(f"telemetry error: {tel_err}")
                     s = b.snapshot()
                     if s is None:
                         continue
+                    now_ut = float(s.ut)
+                    if last_step_ut is not None and now_ut <= last_step_ut:
+                        continue
+                    last_step_ut = now_ut
+                    t_game = max(now_ut - t0_ut, 0.0)
+                    if t_game > max_flight_s:
+                        raise RuntimeError(
+                            f"safety timeout exceeded ({max_flight_s:.0f} s game time) "
+                            f"in phase {mission.phase.value}"
+                        )
 
                     cmd = mission.step(s)
                     if (
@@ -640,7 +647,7 @@ def main(argv: list[str] | None = None) -> int:
                             if cmd.center_engine_only
                             else "ALL ENGINES"
                         )
-                        print(f"[{t_elapsed:5.1f}s] Engine mode -> {eng_label}", flush=True)
+                        print(f"[{t_game:5.1f}s] Engine mode -> {eng_label}", flush=True)
                         last_center_only = cmd.center_engine_only
                     b.controls.apply(
                         throttle=cmd.throttle,
@@ -655,7 +662,7 @@ def main(argv: list[str] | None = None) -> int:
                     if cmd.brakes is not None and cmd.brakes != last_brakes:
                         state_label = "DEPLOYED" if cmd.brakes else "STOWED"
                         print(
-                            f"[{t_elapsed:5.1f}s] Aero brakes/grid fins -> {state_label}",
+                            f"[{t_game:5.1f}s] Aero brakes/grid fins -> {state_label}",
                             flush=True,
                         )
                         last_brakes = cmd.brakes
@@ -674,7 +681,10 @@ def main(argv: list[str] | None = None) -> int:
                     plan_tgo = (
                         float("nan")
                         if cmd.active_plan is None
-                        else cmd.active_plan.duration - max(s.ut - cmd.active_plan.t0_ut, 0.0)
+                        else max(
+                            cmd.active_plan.duration - max(now_ut - cmd.active_plan.t0_ut, 0.0),
+                            0.0,
+                        )
                     )
 
                     stats.record_tick(
@@ -685,12 +695,12 @@ def main(argv: list[str] | None = None) -> int:
                         vh=vh,
                         body_tilt=body_tilt,
                         ang_rate=ang_rate,
-                        now_wall=now_wall,
+                        now_ut=now_ut,
                         prop=prop,
                         env=env,
                     )
                     csv_log.write(
-                        t_elapsed=t_elapsed,
+                        t_elapsed=t_game,
                         state=s,
                         cmd=cmd,
                         h_agl=h_agl,
@@ -702,7 +712,7 @@ def main(argv: list[str] | None = None) -> int:
                     if cmd.phase != last_phase or now_wall - last_log_wall >= 1.0:
                         tgo_s = f"{plan_tgo:4.1f}s" if math.isfinite(plan_tgo) else "   - "
                         print(
-                            f"[{t_elapsed:5.1f}s] {cmd.phase.value:18s} "
+                            f"[{t_game:5.1f}s] {cmd.phase.value:18s} "
                             f"h={h_agl:6.1f}m xy=({s.position.x:5.1f},{s.position.y:5.1f}) "
                             f"vz={s.velocity.z:5.1f} vh={vh:4.1f} "
                             f"thr={cmd.throttle:.2f}/{s.throttle:.2f} "
@@ -726,7 +736,7 @@ def main(argv: list[str] | None = None) -> int:
 
                     if cmd.done:
                         stats.finalize(
-                            duration_s=t_elapsed,
+                            duration_s=t_game,
                             initial_mass=initial_mass,
                             state=s,
                             final_parts=b.part_count(),
