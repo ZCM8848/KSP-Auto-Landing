@@ -416,25 +416,21 @@ class DebugProxy:
             self._owned.append(line)
         return line
 
+    def get_trajectory(self, name: str) -> DebugTrajectory | None:
+        """Return the named :class:`DebugTrajectory`, or ``None`` if absent."""
+        with self._lock:
+            return self._trajectories.get(name)
+
     def trajectory(
         self,
-        positions: Points | str | None = None,
+        positions: Points,
         *,
-        name: str | None = None,
+        name: str,
         frame_name: str = "target",
         color: RGB = (0.0, 1.0, 0.0),
         thickness: float = 0.2,
-    ) -> DebugTrajectory | None:
-        """Create, update, or retrieve a named trajectory.
-
-        **Create / update** — pass *positions* (N waypoints) and a
-        string *name*::
-
-            proxy.trajectory(waypoints, name="predicted", frame_name="target")
-
-        **Retrieve** — pass a string as the first argument::
-
-            traj = proxy.trajectory("predicted")
+    ) -> DebugTrajectory:
+        """Create or update a named trajectory in *frame_name*.
 
         When the number of waypoints is unchanged between calls only
         ``start`` / ``end`` positions are patched on the existing line
@@ -442,18 +438,8 @@ class DebugProxy:
 
         *positions* may be a ``list[tuple]``, ``list[Vector3]``, or a
         2-D ``numpy.ndarray`` of shape ``(N, 3)``.
-
-        Raises:
-            ValueError: if *name* or *positions* are missing during
-                creation.
         """
         with self._lock:
-            if isinstance(positions, str):
-                return self._trajectories.get(positions)
-            if name is None:
-                raise ValueError("name is required when creating a trajectory")
-            if positions is None:
-                raise ValueError("positions are required when creating a trajectory")
             trajectory = self._trajectories.get(name)
             if trajectory is None:
                 trajectory = DebugTrajectory(
@@ -494,3 +480,114 @@ class DebugProxy:
                 drawable.clear()
             self._owned = []
             self._trajectories = {}
+
+
+class AsyncDebugDrawer:
+    """Non-blocking background drawer so debug RPCs never stall a control loop."""
+
+    def __init__(
+        self,
+        debug_proxy: DebugProxy,
+        *,
+        frame_name: str = "target",
+        axis_length: float = 15.0,
+        max_plan_points: int = 12,
+        plan_color: RGB = (0.0, 1.0, 0.3),
+        trail_color: RGB = (0.2, 0.8, 1.0),
+    ) -> None:
+        self._debug = debug_proxy
+        self._frame_name = frame_name
+        self._axis_length = float(axis_length)
+        self._max_plan_points = max(int(max_plan_points), 2)
+        self._plan_color = plan_color
+        self._trail_color = trail_color
+        self._cond = threading.Condition(threading.Lock())
+        self._stop = False
+        self._plan_pts: np.ndarray | None = None
+        self._plan_dirty = False
+        self._trail_queue: list[Vec3] = []
+        self._last_trail_pt: Vec3 | None = None
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self) -> AsyncDebugDrawer:
+        self.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.stop()
+
+    def start(self) -> None:
+        """Draw the frame axes and launch the background drawing thread."""
+        with self._cond:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop = False
+        self._debug.reference_frame(frame_name=self._frame_name, length=self._axis_length)
+        thread = threading.Thread(target=self._run, name="debug-draw", daemon=True)
+        with self._cond:
+            self._thread = thread
+        thread.start()
+
+    def submit_plan(self, positions: np.ndarray) -> None:
+        """Queue the latest trajectory plan (downsampled) for drawing."""
+        n = positions.shape[0]
+        if n > self._max_plan_points:
+            idx = np.linspace(0, n - 1, self._max_plan_points, dtype=int)
+            pts = np.array(positions[idx], dtype=float)
+        else:
+            pts = np.array(positions, dtype=float)
+        with self._cond:
+            self._plan_pts = pts
+            self._plan_dirty = True
+            self._cond.notify()
+
+    def submit_trail(self, point: Vec3) -> None:
+        """Queue a flown-trail waypoint for drawing."""
+        with self._cond:
+            self._trail_queue.append(point)
+            self._cond.notify()
+
+    def stop(self) -> None:
+        """Stop the background drawing thread cleanly."""
+        with self._cond:
+            self._stop = True
+            thread = self._thread
+            self._thread = None
+            self._cond.notify_all()
+        if thread is not None:
+            thread.join(timeout=1.5)
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._stop and not self._plan_dirty and not self._trail_queue:
+                    self._cond.wait()
+                if self._stop:
+                    return
+                plan_pts: np.ndarray | None = None
+                if self._plan_dirty and self._plan_pts is not None:
+                    plan_pts = self._plan_pts
+                    self._plan_dirty = False
+                trail_pts = self._trail_queue
+                self._trail_queue = []
+            try:
+                if plan_pts is not None and len(plan_pts) >= 2:
+                    self._debug.trajectory(
+                        plan_pts,
+                        name="pdg_plan",
+                        frame_name=self._frame_name,
+                        color=self._plan_color,
+                        thickness=0.35,
+                    )
+                for pt in trail_pts:
+                    if self._last_trail_pt is not None:
+                        self._debug.line(
+                            self._last_trail_pt,
+                            pt,
+                            frame_name=self._frame_name,
+                            color=self._trail_color,
+                            thickness=0.25,
+                        )
+                    self._last_trail_pt = pt
+            except Exception:
+                return

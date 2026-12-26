@@ -347,7 +347,7 @@ def sample_lift_table(
 
     Sweeps AoA from 0 to *alpha_max_deg* at a caller-supplied reference state
     and returns the discrete tables consumed by
-    :class:`~recovery.guidance.aerodynamics.LiftTableModel`:
+    :class:`~recovery.guidance.dynamics.aerodynamics.LiftTableModel`:
 
         ``(alpha_pts, cl_table, cd_table, clamp_aoa)``
 

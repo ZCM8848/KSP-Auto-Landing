@@ -1,30 +1,33 @@
 """Controlled trajectory predictor (virtual control -> full trajectory).
 
-:class:`ControlledPredictor` is the sole trajectory integrator of the
-guidance layer.  It propagates a vessel under a piecewise-constant
-:class:`~recovery.guidance.control.VirtualControl` — engine events
-(throttle / engine-set thrust / Isp changes at time or altitude triggers)
+:class:`ControlledPredictor` is the controlled trajectory integrator of the
+guidance layer (sharing low-level Numba kernels in
+:mod:`recovery.guidance.dynamics._numba` with the unpowered helpers in
+:mod:`recovery.guidance.dynamics.ballistics`).  It propagates a vessel under a
+piecewise-constant :class:`~recovery.guidance.dynamics.schedule.VirtualControl` — engine
+events (throttle / engine-set thrust / Isp changes at time or altitude triggers)
 plus a rule-based steering law — and returns the *entire* state trajectory
 as feedback, not just the impact point.  The ballistic case is a coast
 segment (``throttle = 0``); with a drag-only :class:`LiftDragModel` it
 covers the boosterback / coast-impact prediction as well.
 
 The heavy lifting is the numba kernel
-:func:`~recovery.guidance._numba.rk4_controlled`.
+:func:`~recovery.guidance.dynamics._numba.rk4_controlled`.
 """
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
 
-from ..specs import BodySpec
-from ..types import FlightState, Vector3
+from ...specs import BodySpec
+from ...types import FlightState, Vector3
 from ._numba import rk4_controlled
 from .aerodynamics import LiftDragModel, LiftTableModel
-from .control import (
+from .schedule import (
     BrakeToThrottle,
     ConstantThrottle,
     FixedNose,
@@ -35,7 +38,7 @@ from .control import (
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ImpactResult:
     """A crossing state on a :class:`ControlledPredictor` trajectory.
 
@@ -51,7 +54,7 @@ class ImpactResult:
     """Time of the crossing (seconds)."""
 
 
-@dataclass
+@dataclass(slots=True)
 class Trajectory:
     r"""The full predicted state history returned as feedback.
 
@@ -139,6 +142,7 @@ class ControlledPredictor:
         self._aero = aero
         self._dt = float(dt)
         self._t_max = float(t_max)
+        self._scratch = threading.local()
 
         c = float(np.linalg.norm(self._center))
         self._up = (-self._center / c) if c > 1e-9 else np.array([0.0, 0.0, 1.0])
@@ -280,7 +284,10 @@ class ControlledPredictor:
                 seg_trigger_val[i] = trig.value
                 seg_trigger_kind[i] = int(trig.kind)
 
-        out = np.empty((max_n, 8), dtype=float)
+        out: np.ndarray | None = getattr(self._scratch, "out", None)
+        if out is None or out.shape[0] < max_n:
+            out = np.empty((max_n, 8), dtype=np.float64)
+            self._scratch.out = out
         n_steps, hit = rk4_controlled(
             r0, v0, float(mass),
             self._mu, self._omega, self._center, self._radius,
@@ -294,10 +301,12 @@ class ControlledPredictor:
             bool(stop_on_endpoint),
         )
 
-        times = out[:n_steps, 0]
-        positions = out[:n_steps, 1:4]
-        velocities = out[:n_steps, 4:7]
-        masses = out[:n_steps, 7]
+        # Copy only populated rows so returned Trajectory owns minimal memory
+        # and does not alias the reusable thread-local scratch buffer.
+        times = out[:n_steps, 0].copy()
+        positions = out[:n_steps, 1:4].copy()
+        velocities = out[:n_steps, 4:7].copy()
+        masses = out[:n_steps, 7].copy()
 
         impact = None
         endpoint = None

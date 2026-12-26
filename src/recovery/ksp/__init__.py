@@ -2,7 +2,7 @@
 
 from ..types import FlightState, Quaternion, Situation, Vector3
 from .control import VesselControls
-from .debug import DebugLine, DebugMarker, DebugProxy, DebugTrajectory
+from .debug import AsyncDebugDrawer, DebugLine, DebugMarker, DebugProxy, DebugTrajectory
 from .exceptions import (
     AmbiguousVesselName,
     DebugNotEnabled,
@@ -13,10 +13,13 @@ from .exceptions import (
     VesselNotFound,
     VesselNotResolved,
 )
+from .inspection import BodyInfo
 from .manager import ConnectionManager
 from .vessel import VesselHandle
 
 __all__ = [
+    "AsyncDebugDrawer",
+    "BodyInfo",
     "ConnectionManager",
     "VesselHandle",
     "VesselControls",

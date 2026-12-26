@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pytest
@@ -12,12 +12,14 @@ pytest.importorskip("openscvx")
 
 from recovery.guidance import (  # noqa: E402
     FlightEnvelope,
+    PropulsionConstraints,
+    tilt_angle_deg,
+)
+from recovery.missions import (  # noqa: E402
     GrasshopperConfig,
     GrasshopperMission,
     HopMode,
     HopPhase,
-    PropulsionConstraints,
-    tilt_angle_deg,
 )
 from recovery.specs import BodySpec, DragSpec  # noqa: E402
 from recovery.types import FlightState, Quaternion, Situation, TorquePair, Vector3  # noqa: E402
@@ -292,7 +294,7 @@ def _run_closed_loop(
         _make_state(veh, ut, pos, vel, mass, nose, throttle, surface_altitude=_radar_alt(pos))
     )
     assert mission.derived is not None
-    att_lag = mission.derived.capabilities.tau_att if tau_att is None else tau_att
+    att_lag = mission.derived.tuning.capabilities.tau_att if tau_att is None else tau_att
 
     peak_agl = 0.0
     max_divert = 0.0
@@ -309,12 +311,10 @@ def _run_closed_loop(
 
     def _active_veh() -> VehicleSpec:
         if center_only and center_thrust_fraction is not None:
-            return VehicleSpec(
-                **{
-                    **veh.__dict__,
-                    "avail_thrust": veh.avail_thrust * center_thrust_fraction,
-                    "eng_torque": veh.eng_torque * center_thrust_fraction,
-                }
+            return replace(
+                veh,
+                avail_thrust=veh.avail_thrust * center_thrust_fraction,
+                eng_torque=veh.eng_torque * center_thrust_fraction,
             )
         return veh
 
@@ -555,8 +555,8 @@ def test_point_to_point_lz3_10km_coast_relight() -> None:
 
 def test_coast_holds_retrograde_and_triggers_attitude_divergence_relight() -> None:
     """High-altitude descending coast holds retrograde and relights on divergence."""
-    from recovery.guidance.pdg import PdgSolution
     from recovery.guidance.plan import Plan
+    from recovery.guidance.planning.pdg import PdgSolution
 
     cfg = GrasshopperConfig(
         mode=HopMode.COAST_RELIGHT,
@@ -584,6 +584,10 @@ def test_coast_holds_retrograde_and_triggers_attitude_divergence_relight() -> No
 
         def refresh(self, *args: object, **kwargs: object) -> None:
             pass
+
+        def wait_idle(self, timeout: float = 5.0) -> bool:
+            del timeout
+            return True
 
         def latest_plan(self) -> Plan | None:
             return self._sol.plan
@@ -619,8 +623,12 @@ def test_coast_holds_retrograde_and_triggers_attitude_divergence_relight() -> No
         slack_violation=0.0,
     )
     stub_descent = _StubDescent(stub_sol)
-    mission._descent = stub_descent  # type: ignore[assignment]
-    mission._injected_descent = stub_descent  # type: ignore[assignment]
+    mission = GrasshopperMission(
+        VTVL_GRIDFIN.body,
+        VTVL_GRIDFIN.drag,
+        config=cfg,
+        descent_planner=stub_descent,  # type: ignore[arg-type]
+    )
 
     pad_state = _make_state(
         VTVL_GRIDFIN,
@@ -640,9 +648,9 @@ def test_coast_holds_retrograde_and_triggers_attitude_divergence_relight() -> No
         mission._phase = HopPhase.COAST  # noqa: SLF001
 
         # Across apogee with nonzero horizontal velocity, aero nose stays upright.
-        from recovery.guidance.grasshopper import _coast_aero_nose
+        from recovery.guidance.control.tracking import coast_aero_nose
 
-        apogee_nose = _coast_aero_nose(
+        apogee_nose = coast_aero_nose(
             np.array([14.0, 0.0, 0.5], dtype=float), max_tilt_deg=13.4
         )
         assert apogee_nose == (0.0, 0.0, 1.0)
@@ -672,7 +680,7 @@ def test_coast_holds_retrograde_and_triggers_attitude_divergence_relight() -> No
 
         # Large attitude divergence near cmd_max_tilt_deg must trigger Gate 5 relight.
         assert mission.derived is not None
-        bad_tilt = math.radians(mission.derived.cmd_max_tilt_deg + 0.5)
+        bad_tilt = math.radians(mission.derived.tuning.cmd_max_tilt_deg + 0.5)
         bad_nose = np.array([math.sin(bad_tilt), 0.0, math.cos(bad_tilt)], dtype=float)
         bad_state = _make_state(VTVL_GRIDFIN, 10.5, pos, vel, 22000.0, bad_nose, 0.0)
         cmd_div = mission.step(bad_state, dt=0.02)
@@ -686,8 +694,8 @@ def test_coast_holds_retrograde_and_triggers_attitude_divergence_relight() -> No
 
 def test_powered_descent_braking_floor_and_terminal_upward_abort() -> None:
     """Braking floor overrides low-throttle plans; upward escape aborts terminal."""
-    from recovery.guidance.pdg import PdgSolution
     from recovery.guidance.plan import Plan
+    from recovery.guidance.planning.pdg import PdgSolution
 
     cfg = GrasshopperConfig(
         mode=HopMode.COAST_RELIGHT,
@@ -716,6 +724,10 @@ def test_powered_descent_braking_floor_and_terminal_upward_abort() -> None:
         def refresh(self, *args: object, **kwargs: object) -> None:
             pass
 
+        def wait_idle(self, timeout: float = 5.0) -> bool:
+            del timeout
+            return True
+
         def latest_plan(self) -> Plan | None:
             return self._sol.plan
 
@@ -741,8 +753,12 @@ def test_powered_descent_braking_floor_and_terminal_upward_abort() -> None:
             slack_violation=0.0,
         )
     )
-    mission._descent = stub  # type: ignore[assignment]
-    mission._injected_descent = stub  # type: ignore[assignment]
+    mission = GrasshopperMission(
+        VTVL_GRIDFIN.body,
+        VTVL_GRIDFIN.drag,
+        config=cfg,
+        descent_planner=stub,  # type: ignore[arg-type]
+    )
     pad_state = _make_state(
         VTVL_GRIDFIN,
         0.0,
@@ -753,9 +769,12 @@ def test_powered_descent_braking_floor_and_terminal_upward_abort() -> None:
         0.0,
     )
     try:
+        from recovery.guidance.modes import LandingStage
+
         mission.start(pad_state)
+        assert mission.landing is not None
         mission._phase = HopPhase.POWERED_DESCENT  # noqa: SLF001
-        mission._active_plan = plan  # noqa: SLF001
+        mission.landing.enter(LandingStage.POWERED_DESCENT, pad_state, active_plan=plan)
 
         fast_state = _make_state(
             VTVL_GRIDFIN,
@@ -811,7 +830,7 @@ def test_orbital_booster_10km_lz3_3_to_1_landing() -> None:
 
 def test_orbital_booster_light_return_1_engine_landing() -> None:
     """Light return mass switches to center engine in COAST before relight."""
-    light = VehicleSpec(**{**NEW_SHEPARD_VTVL.__dict__, "mass": 48000.0})
+    light = replace(NEW_SHEPARD_VTVL, mass=48000.0)
     res = _run_closed_loop(
         light,
         mode=HopMode.COAST_RELIGHT,
@@ -852,9 +871,9 @@ def test_orbital_booster_heavy_no_premature_center_cutoff() -> None:
 
 def test_orbital_booster_high_q_prograde_and_descent_funnel_cap() -> None:
     """Verify physics-derived entry tilt, high-q prograde hold, and descent funnel cap."""
-    from recovery.guidance.grasshopper import _derive_mission_params
-    from recovery.guidance.pdg import PdgSolution
     from recovery.guidance.plan import Plan
+    from recovery.guidance.planning.pdg import PdgSolution
+    from recovery.missions.hop_sizing import derive_mission_params
 
     env = FlightEnvelope(max_tilt_deg=15.0, terminal_max_tilt_deg=2.0)
     prop = PropulsionConstraints(min_throttle=0.40, max_throttle=0.95, max_restarts=1)
@@ -877,7 +896,7 @@ def test_orbital_booster_high_q_prograde_and_descent_funnel_cap() -> None:
         np.array([0.0, 0.0, 1.0]),
         0.0,
     )
-    ns_derived = _derive_mission_params(
+    ns_derived = derive_mission_params(
         NEW_SHEPARD_VTVL.body,
         NEW_SHEPARD_VTVL.drag,
         ns_pad,
@@ -885,7 +904,7 @@ def test_orbital_booster_high_q_prograde_and_descent_funnel_cap() -> None:
         pad_z=NEW_SHEPARD_VTVL.pad_z,
         include_meco=False,
     )
-    assert ns_derived.terminal_entry_tilt_deg < 3.5
+    assert ns_derived.tuning.terminal_entry_tilt_deg < 3.5
 
     ns_land = _make_state(
         NEW_SHEPARD_VTVL,
@@ -896,7 +915,7 @@ def test_orbital_booster_high_q_prograde_and_descent_funnel_cap() -> None:
         np.array([0.0, 0.0, 1.0]),
         0.50,
     )
-    ns_land_derived = _derive_mission_params(
+    ns_land_derived = derive_mission_params(
         NEW_SHEPARD_VTVL.body,
         NEW_SHEPARD_VTVL.drag,
         ns_land,
@@ -905,7 +924,7 @@ def test_orbital_booster_high_q_prograde_and_descent_funnel_cap() -> None:
         include_meco=False,
         h_ref_for_mass=0.0,
     )
-    assert ns_land_derived.terminal_entry_tilt_deg <= env.terminal_max_tilt_deg + 0.1
+    assert ns_land_derived.tuning.terminal_entry_tilt_deg <= env.terminal_max_tilt_deg + 0.1
 
     agile_cfg = GrasshopperConfig(
         mode=HopMode.COAST_RELIGHT,
@@ -924,7 +943,7 @@ def test_orbital_booster_high_q_prograde_and_descent_funnel_cap() -> None:
         np.array([0.0, 0.0, 1.0]),
         0.0,
     )
-    agile_derived = _derive_mission_params(
+    agile_derived = derive_mission_params(
         VTVL.body,
         VTVL.drag,
         agile_pad,
@@ -932,7 +951,7 @@ def test_orbital_booster_high_q_prograde_and_descent_funnel_cap() -> None:
         pad_z=VTVL.pad_z,
         include_meco=False,
     )
-    assert math.isclose(agile_derived.terminal_entry_tilt_deg, 5.0, abs_tol=1e-6)
+    assert math.isclose(agile_derived.tuning.terminal_entry_tilt_deg, 5.0, abs_tol=1e-6)
 
     class _StubPlanner:
         def __init__(self, sol: PdgSolution) -> None:
@@ -950,6 +969,10 @@ def test_orbital_booster_high_q_prograde_and_descent_funnel_cap() -> None:
 
         def refresh(self, *args: object, **kwargs: object) -> None:
             pass
+
+        def wait_idle(self, timeout: float = 5.0) -> bool:
+            del timeout
+            return True
 
         def latest_plan(self) -> Plan | None:
             return self._sol.plan
@@ -1006,8 +1029,11 @@ def test_orbital_booster_high_q_prograde_and_descent_funnel_cap() -> None:
             ),
             masses=np.array([60000.0, 59500.0], dtype=float),
         )
+        from recovery.guidance.modes import LandingStage
+
+        assert mission.landing is not None
         mission._phase = HopPhase.POWERED_DESCENT  # noqa: SLF001
-        mission._active_plan = desc_plan  # noqa: SLF001
+        mission.landing.enter(LandingStage.POWERED_DESCENT, ns_pad, active_plan=desc_plan)
         mission._guard.reset(  # noqa: SLF001
             initial_nose=(0.0, 0.0, 1.0),
             initial_throttle=0.45,
@@ -1026,8 +1052,9 @@ def test_orbital_booster_high_q_prograde_and_descent_funnel_cap() -> None:
         assert cmd_desc.guarded.tilt_deg <= env.terminal_max_tilt_deg + 0.05
 
         # Case 3a: Stale high-q ascent far from MECO bounds AoA within terminal_max_tilt_deg.
+        assert mission._runtime is not None  # noqa: SLF001
         mission._phase = HopPhase.ASCENT_DIVERT  # noqa: SLF001
-        mission._active_plan = dummy_plan  # noqa: SLF001
+        mission._runtime.active_ascent_plan = dummy_plan  # noqa: SLF001
         stub.last_error = "infeasible"
         vel_asc = np.array([-8.0, 8.0, 260.0], dtype=float)
         vel_unit = vel_asc / float(np.linalg.norm(vel_asc))
@@ -1092,7 +1119,7 @@ def test_terminal_center_engine_torque_scaling_standup_and_com_shift() -> None:
     """Verify center-engine torque scaling, flare stand-up taper, and CoM-shift safety."""
     from dataclasses import replace
 
-    from recovery.guidance.grasshopper import TerminalTouchdownController
+    from recovery.guidance.control.terminal import TerminalTouchdownController
 
     env = FlightEnvelope(max_tilt_deg=15.0, terminal_max_tilt_deg=2.0, touchdown_speed=0.8)
     prop = PropulsionConstraints(min_throttle=0.40, max_throttle=0.95, max_restarts=1)
@@ -1156,8 +1183,9 @@ def test_terminal_center_engine_torque_scaling_standup_and_com_shift() -> None:
         )
         mission.start(ns_pad)
         assert mission.derived is not None
-        alpha_3eng = mission.derived.capabilities.alpha_att_powered
-        kp_3eng = mission.derived.terminal_kp_xy
+        assert mission.landing is not None
+        alpha_3eng = mission.derived.tuning.capabilities.alpha_att_powered
+        kp_3eng = mission.derived.tuning.terminal_kp_xy
 
         stale_3eng_td = _make_state(
             NEW_SHEPARD_VTVL,
@@ -1169,12 +1197,12 @@ def test_terminal_center_engine_torque_scaling_standup_and_com_shift() -> None:
             0.40,
             surface_altitude=pad_z + 4.5,
         )
-        mission._activate_center_engine(  # noqa: SLF001
+        mission.landing.activate_center_engine(
             stale_3eng_td, h_agl=4.5, replan_descent=False
         )
         assert mission.derived is not None
-        alpha_1eng_stale = mission.derived.capabilities.alpha_att_powered
-        kp_1eng_stale = mission.derived.terminal_kp_xy
+        alpha_1eng_stale = mission.derived.tuning.capabilities.alpha_att_powered
+        kp_1eng_stale = mission.derived.tuning.terminal_kp_xy
         assert alpha_1eng_stale < 0.45 * alpha_3eng
         assert kp_1eng_stale < kp_3eng
 
@@ -1191,9 +1219,9 @@ def test_terminal_center_engine_torque_scaling_standup_and_com_shift() -> None:
                 Vector3(tq.positive.x * f_c, tq.positive.y * f_c, tq.positive.z * f_c),
             ),
         )
-        mission._refresh_gate_for_mass(actual_1eng_td, h_agl=4.3)  # noqa: SLF001
+        mission.landing.refresh_for_mass(actual_1eng_td, h_agl=4.3)
         assert mission.derived is not None
-        assert mission.derived.capabilities.alpha_att_powered == pytest.approx(
+        assert mission.derived.tuning.capabilities.alpha_att_powered == pytest.approx(
             alpha_1eng_stale, rel=1e-2
         )
 
@@ -1233,7 +1261,7 @@ def test_terminal_center_engine_torque_scaling_standup_and_com_shift() -> None:
 
 def test_cbf_braking_floor_smooth_and_chatter_free() -> None:
     """Tsiolkovsky CBF braking floor is continuous and eliminates PD throttle chatter."""
-    from recovery.guidance.vtvl_controllers import compute_braking_floor_accel
+    from recovery.guidance.control.ignition import compute_braking_floor_accel
 
     # 1. Continuity & monotonicity across a_req / a_brake_cap in [0.5, 1.2].
     h_agl = 1200.0
@@ -1318,24 +1346,28 @@ def test_cbf_braking_floor_smooth_and_chatter_free() -> None:
             thr = 0.45
             dt = 0.02
             ut = 100.0
+            from recovery.guidance.modes import LandingStage
+
             st0 = _make_state(veh, ut, pos, vel, cur_mass, nose, thr)
-            m._refresh_gate_for_mass(st0, h_agl=float(pos[2]) - veh.pad_z)  # noqa: SLF001
+            assert m.landing is not None
+            assert m.landing.planner is not None
+            m.landing.refresh_for_mass(st0, h_agl=float(pos[2]) - veh.pad_z)
             m._phase = HopPhase.POWERED_DESCENT  # noqa: SLF001
+            m.landing.enter(LandingStage.POWERED_DESCENT, st0)
             m._guard.reset(  # noqa: SLF001
                 initial_nose=(0.0, 0.0, 1.0), initial_throttle=thr, engine_lit=True
             )
-            assert m._descent is not None  # noqa: SLF001
-            m._descent.refresh(  # noqa: SLF001
+            m.landing.planner.refresh(
                 st0,
-                target=m._gate_target,  # noqa: SLF001
+                target=m.gate_target,
                 available_thrust=veh.avail_thrust,
                 use_warm_start=False,
             )
             m.wait_planners_idle()
             if freeze_replan:
-                m._maybe_replan = lambda *a, **kw: None  # type: ignore[method-assign] # noqa: SLF001
+                m.landing.replan_enabled = False
 
-            att_lag = m.derived.capabilities.tau_att
+            att_lag = m.derived.tuning.capabilities.tau_att
             center = np.asarray(veh.body.body_center, dtype=float)
             omega = np.asarray(veh.body.omega, dtype=float)
             thr_q = [thr, thr]

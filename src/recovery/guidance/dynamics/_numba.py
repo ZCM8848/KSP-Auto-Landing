@@ -113,6 +113,44 @@ def _nose_jit(kind: int, fx: float, fy: float, fz: float,
 
 
 @njit(cache=True)
+def _grav_rot_accel_jit(
+    rx: float,
+    ry: float,
+    rz: float,
+    vx: float,
+    vy: float,
+    vz: float,
+    mu: float,
+    omega: np.ndarray,
+    center: np.ndarray,
+) -> tuple[float, float, float, float]:
+    """Gravity + Coriolis + centrifugal acceleration and planet-centre distance."""
+    dx = rx - center[0]
+    dy = ry - center[1]
+    dz = rz - center[2]
+    dist = sqrt(dx * dx + dy * dy + dz * dz)
+    dist3 = dist * dist * dist
+    if dist3 < 1.0:
+        dist3 = 1.0
+    g = -mu / dist3
+    a0 = g * dx
+    a1 = g * dy
+    a2 = g * dz
+    # Coriolis
+    a0 += -2.0 * (omega[1] * vz - omega[2] * vy)
+    a1 += -2.0 * (omega[2] * vx - omega[0] * vz)
+    a2 += -2.0 * (omega[0] * vy - omega[1] * vx)
+    # centrifugal
+    ox_dx = omega[1] * dz - omega[2] * dy
+    ox_dy = omega[2] * dx - omega[0] * dz
+    ox_dz = omega[0] * dy - omega[1] * dx
+    a0 += -(omega[1] * ox_dz - omega[2] * ox_dy)
+    a1 += -(omega[2] * ox_dx - omega[0] * ox_dz)
+    a2 += -(omega[0] * ox_dy - omega[1] * ox_dx)
+    return a0, a1, a2, dist
+
+
+@njit(cache=True)
 def _accel_ctrl_jit(rx: float, ry: float, rz: float,
                     vx: float, vy: float, vz: float, m: float,
                     thr: float, thrust: float, isp: float,
@@ -130,26 +168,7 @@ def _accel_ctrl_jit(rx: float, ry: float, rz: float,
     along ``-v`` and body lift perpendicular to ``v`` toward the nose side.
     Returns ``(ax, ay, az)`` as a scalar tuple (no hot-loop allocation).
     """
-    dx = rx - center[0]
-    dy = ry - center[1]
-    dz = rz - center[2]
-    dist = sqrt(dx * dx + dy * dy + dz * dz)
-    inv_cube = 1.0 / (dist * dist * dist)
-    g = -mu * inv_cube
-    a0 = g * dx
-    a1 = g * dy
-    a2 = g * dz
-    # Coriolis
-    a0 += -2.0 * (omega[1] * vz - omega[2] * vy)
-    a1 += -2.0 * (omega[2] * vx - omega[0] * vz)
-    a2 += -2.0 * (omega[0] * vy - omega[1] * vx)
-    # centrifugal
-    ox_dx = omega[1] * dz - omega[2] * dy
-    ox_dy = omega[2] * dx - omega[0] * dz
-    ox_dz = omega[0] * dy - omega[1] * dx
-    a0 += -(omega[1] * ox_dz - omega[2] * ox_dy)
-    a1 += -(omega[2] * ox_dx - omega[0] * ox_dz)
-    a2 += -(omega[0] * ox_dy - omega[1] * ox_dx)
+    a0, a1, a2, dist = _grav_rot_accel_jit(rx, ry, rz, vx, vy, vz, mu, omega, center)
     # attitude-dependent aero: drag (zero-lift + induced) + body lift
     if use_aero:
         alt = dist - sea_r
@@ -467,28 +486,7 @@ def _ballistic_accel_jit(
     cd_area: float,
 ) -> tuple[float, float, float]:
     """Gravity + Coriolis + centrifugal + isotropic drag acceleration."""
-    dx = rx - center[0]
-    dy = ry - center[1]
-    dz = rz - center[2]
-    dist = sqrt(dx * dx + dy * dy + dz * dz)
-    dist3 = dist * dist * dist
-    if dist3 < 1.0:
-        dist3 = 1.0
-    g = -mu / dist3
-    a0 = g * dx
-    a1 = g * dy
-    a2 = g * dz
-    # Coriolis
-    a0 += -2.0 * (omega[1] * vz - omega[2] * vy)
-    a1 += -2.0 * (omega[2] * vx - omega[0] * vz)
-    a2 += -2.0 * (omega[0] * vy - omega[1] * vx)
-    # centrifugal
-    ox_dx = omega[1] * dz - omega[2] * dy
-    ox_dy = omega[2] * dx - omega[0] * dz
-    ox_dz = omega[0] * dy - omega[1] * dx
-    a0 += -(omega[1] * ox_dz - omega[2] * ox_dy)
-    a1 += -(omega[2] * ox_dx - omega[0] * ox_dz)
-    a2 += -(omega[0] * ox_dy - omega[1] * ox_dx)
+    a0, a1, a2, dist = _grav_rot_accel_jit(rx, ry, rz, vx, vy, vz, mu, omega, center)
     if cd_area > 0.0 and alts.size > 0 and m > 0.0:
         alt = dist - sea_r
         rho = _interp_jit(alt, alts, densities)
@@ -500,6 +498,55 @@ def _ballistic_accel_jit(
                 a1 -= drag * vy
                 a2 -= drag * vz
     return a0, a1, a2
+
+
+@njit(cache=True)
+def _ballistic_rk4_step(
+    rx: float,
+    ry: float,
+    rz: float,
+    vx: float,
+    vy: float,
+    vz: float,
+    mass: float,
+    h: float,
+    mu: float,
+    omega: np.ndarray,
+    center: np.ndarray,
+    alts: np.ndarray,
+    densities: np.ndarray,
+    sea_r: float,
+    cd_area: float,
+) -> tuple[float, float, float, float, float, float]:
+    """Advance one unpowered ballistic RK4 step of size *h*."""
+    h2 = 0.5 * h
+    h6 = h / 6.0
+    a1x, a1y, a1z = _ballistic_accel_jit(
+        rx, ry, rz, vx, vy, vz, mass, mu, omega, center, alts, densities, sea_r, cd_area
+    )
+    r2x, r2y, r2z = rx + h2 * vx, ry + h2 * vy, rz + h2 * vz
+    v2x, v2y, v2z = vx + h2 * a1x, vy + h2 * a1y, vz + h2 * a1z
+    a2x, a2y, a2z = _ballistic_accel_jit(
+        r2x, r2y, r2z, v2x, v2y, v2z, mass, mu, omega, center, alts, densities, sea_r, cd_area
+    )
+    r3x, r3y, r3z = rx + h2 * v2x, ry + h2 * v2y, rz + h2 * v2z
+    v3x, v3y, v3z = vx + h2 * a2x, vy + h2 * a2y, vz + h2 * a2z
+    a3x, a3y, a3z = _ballistic_accel_jit(
+        r3x, r3y, r3z, v3x, v3y, v3z, mass, mu, omega, center, alts, densities, sea_r, cd_area
+    )
+    r4x, r4y, r4z = rx + h * v3x, ry + h * v3y, rz + h * v3z
+    v4x, v4y, v4z = vx + h * a3x, vy + h * a3y, vz + h * a3z
+    a4x, a4y, a4z = _ballistic_accel_jit(
+        r4x, r4y, r4z, v4x, v4y, v4z, mass, mu, omega, center, alts, densities, sea_r, cd_area
+    )
+    return (
+        rx + h6 * (vx + 2.0 * v2x + 2.0 * v3x + v4x),
+        ry + h6 * (vy + 2.0 * v2y + 2.0 * v3y + v4y),
+        rz + h6 * (vz + 2.0 * v2z + 2.0 * v3z + v4z),
+        vx + h6 * (a1x + 2.0 * a2x + 2.0 * a3x + a4x),
+        vy + h6 * (a1y + 2.0 * a2y + 2.0 * a3y + a4y),
+        vz + h6 * (a1z + 2.0 * a2z + 2.0 * a3z + a4z),
+    )
 
 
 @njit(cache=True)
@@ -529,32 +576,9 @@ def propagate_ballistic_jit(
     mass = m if m > 1.0 else 1.0
     while rem > 1e-9:
         h = step_nom if step_nom < rem else rem
-        h2 = 0.5 * h
-        h6 = h / 6.0
-        a1x, a1y, a1z = _ballistic_accel_jit(
-            rx, ry, rz, vx, vy, vz, mass, mu, omega, center, alts, densities, sea_r, cd_area
+        rx, ry, rz, vx, vy, vz = _ballistic_rk4_step(
+            rx, ry, rz, vx, vy, vz, mass, h, mu, omega, center, alts, densities, sea_r, cd_area
         )
-        r2x, r2y, r2z = rx + h2 * vx, ry + h2 * vy, rz + h2 * vz
-        v2x, v2y, v2z = vx + h2 * a1x, vy + h2 * a1y, vz + h2 * a1z
-        a2x, a2y, a2z = _ballistic_accel_jit(
-            r2x, r2y, r2z, v2x, v2y, v2z, mass, mu, omega, center, alts, densities, sea_r, cd_area
-        )
-        r3x, r3y, r3z = rx + h2 * v2x, ry + h2 * v2y, rz + h2 * v2z
-        v3x, v3y, v3z = vx + h2 * a2x, vy + h2 * a2y, vz + h2 * a2z
-        a3x, a3y, a3z = _ballistic_accel_jit(
-            r3x, r3y, r3z, v3x, v3y, v3z, mass, mu, omega, center, alts, densities, sea_r, cd_area
-        )
-        r4x, r4y, r4z = rx + h * v3x, ry + h * v3y, rz + h * v3z
-        v4x, v4y, v4z = vx + h * a3x, vy + h * a3y, vz + h * a3z
-        a4x, a4y, a4z = _ballistic_accel_jit(
-            r4x, r4y, r4z, v4x, v4y, v4z, mass, mu, omega, center, alts, densities, sea_r, cd_area
-        )
-        rx += h6 * (vx + 2.0 * v2x + 2.0 * v3x + v4x)
-        ry += h6 * (vy + 2.0 * v2y + 2.0 * v3y + v4y)
-        rz += h6 * (vz + 2.0 * v2z + 2.0 * v3z + v4z)
-        vx += h6 * (a1x + 2.0 * a2x + 2.0 * a3x + a4x)
-        vy += h6 * (a1y + 2.0 * a2y + 2.0 * a3y + a4y)
-        vz += h6 * (a1z + 2.0 * a2z + 2.0 * a3z + a4z)
         rem -= h
     r_out = np.empty(3, dtype=np.float64)
     v_out = np.empty(3, dtype=np.float64)
@@ -591,34 +615,11 @@ def predict_ballistic_apogee_jit(
         return (agl if agl > 0.0 else 0.0), rx, ry, 0.0
     mass = m if m > 1.0 else 1.0
     h = dt if dt > 1e-2 else 1e-2
-    h2 = 0.5 * h
-    h6 = h / 6.0
     t = 0.0
     while t < max_time:
-        a1x, a1y, a1z = _ballistic_accel_jit(
-            rx, ry, rz, vx, vy, vz, mass, mu, omega, center, alts, densities, sea_r, cd_area
+        rnx, rny, rnz, vnx, vny, vnz = _ballistic_rk4_step(
+            rx, ry, rz, vx, vy, vz, mass, h, mu, omega, center, alts, densities, sea_r, cd_area
         )
-        r2x, r2y, r2z = rx + h2 * vx, ry + h2 * vy, rz + h2 * vz
-        v2x, v2y, v2z = vx + h2 * a1x, vy + h2 * a1y, vz + h2 * a1z
-        a2x, a2y, a2z = _ballistic_accel_jit(
-            r2x, r2y, r2z, v2x, v2y, v2z, mass, mu, omega, center, alts, densities, sea_r, cd_area
-        )
-        r3x, r3y, r3z = rx + h2 * v2x, ry + h2 * v2y, rz + h2 * v2z
-        v3x, v3y, v3z = vx + h2 * a2x, vy + h2 * a2y, vz + h2 * a2z
-        a3x, a3y, a3z = _ballistic_accel_jit(
-            r3x, r3y, r3z, v3x, v3y, v3z, mass, mu, omega, center, alts, densities, sea_r, cd_area
-        )
-        r4x, r4y, r4z = rx + h * v3x, ry + h * v3y, rz + h * v3z
-        v4x, v4y, v4z = vx + h * a3x, vy + h * a3y, vz + h * a3z
-        a4x, a4y, a4z = _ballistic_accel_jit(
-            r4x, r4y, r4z, v4x, v4y, v4z, mass, mu, omega, center, alts, densities, sea_r, cd_area
-        )
-        rnx = rx + h6 * (vx + 2.0 * v2x + 2.0 * v3x + v4x)
-        rny = ry + h6 * (vy + 2.0 * v2y + 2.0 * v3y + v4y)
-        rnz = rz + h6 * (vz + 2.0 * v2z + 2.0 * v3z + v4z)
-        vnx = vx + h6 * (a1x + 2.0 * a2x + 2.0 * a3x + a4x)
-        vny = vy + h6 * (a1y + 2.0 * a2y + 2.0 * a3y + a4y)
-        vnz = vz + h6 * (a1z + 2.0 * a2z + 2.0 * a3z + a4z)
         if vnz <= 0.0:
             denom = vz - vnz
             frac = vz / denom if denom > 1e-9 else 0.0
@@ -666,36 +667,13 @@ def predict_hoverslam_ignition_jit(
     vz = float(v0[2])
     mass = m if m > 1.0 else 1.0
     h = dt if dt > 1e-2 else 1e-2
-    h2 = 0.5 * h
-    h6 = h / 6.0
     t = 0.0
     r_out = np.empty(3, dtype=np.float64)
     v_out = np.empty(3, dtype=np.float64)
     while t < max_time:
-        a1x, a1y, a1z = _ballistic_accel_jit(
-            rx, ry, rz, vx, vy, vz, mass, mu, omega, center, alts, densities, sea_r, cd_area
+        rx, ry, rz, vx, vy, vz = _ballistic_rk4_step(
+            rx, ry, rz, vx, vy, vz, mass, h, mu, omega, center, alts, densities, sea_r, cd_area
         )
-        r2x, r2y, r2z = rx + h2 * vx, ry + h2 * vy, rz + h2 * vz
-        v2x, v2y, v2z = vx + h2 * a1x, vy + h2 * a1y, vz + h2 * a1z
-        a2x, a2y, a2z = _ballistic_accel_jit(
-            r2x, r2y, r2z, v2x, v2y, v2z, mass, mu, omega, center, alts, densities, sea_r, cd_area
-        )
-        r3x, r3y, r3z = rx + h2 * v2x, ry + h2 * v2y, rz + h2 * v2z
-        v3x, v3y, v3z = vx + h2 * a2x, vy + h2 * a2y, vz + h2 * a2z
-        a3x, a3y, a3z = _ballistic_accel_jit(
-            r3x, r3y, r3z, v3x, v3y, v3z, mass, mu, omega, center, alts, densities, sea_r, cd_area
-        )
-        r4x, r4y, r4z = rx + h * v3x, ry + h * v3y, rz + h * v3z
-        v4x, v4y, v4z = vx + h * a3x, vy + h * a3y, vz + h * a3z
-        a4x, a4y, a4z = _ballistic_accel_jit(
-            r4x, r4y, r4z, v4x, v4y, v4z, mass, mu, omega, center, alts, densities, sea_r, cd_area
-        )
-        rx += h6 * (vx + 2.0 * v2x + 2.0 * v3x + v4x)
-        ry += h6 * (vy + 2.0 * v2y + 2.0 * v3y + v4y)
-        rz += h6 * (vz + 2.0 * v2z + 2.0 * v3z + v4z)
-        vx += h6 * (a1x + 2.0 * a2x + 2.0 * a3x + a4x)
-        vy += h6 * (a1y + 2.0 * a2y + 2.0 * a3y + a4y)
-        vz += h6 * (a1z + 2.0 * a2z + 2.0 * a3z + a4z)
         t += h
         h_cur = rz - pad_z
         if h_cur <= h_gate:

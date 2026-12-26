@@ -1,9 +1,9 @@
-"""Mission configuration, phases, and physics-derived sizing for VTVL hops.
+"""Mission configuration, phases, MECO logic, and ascent sizing for VTVL hops.
 
-All dimensional thresholds, control gains, tilt margins, MECO targets, and
-relight gates are derived analytically from :class:`VehicleCapabilities`,
-:class:`~recovery.specs.BodySpec`, and :class:`~recovery.specs.DragSpec` with
-zero vehicle- or planet-specific magic numbers.
+Adaptive touchdown gates and closed-loop controller gains are delegated to
+:mod:`recovery.guidance.control.tuning`; this module contains only
+Grasshopper-specific mission goals, pad-clear sizing, and ballistic-apex MECO
+logic.
 """
 
 from __future__ import annotations
@@ -14,11 +14,26 @@ from enum import StrEnum
 
 import numpy as np
 
+from ..guidance.constraints import (
+    FlightEnvelope,
+    PropulsionConstraints,
+    Vec3,
+    VehicleCapabilities,
+    tilt_angle_deg,
+)
+from ..guidance.control.ignition import RelightConfig
+from ..guidance.control.propulsion import ClusterPolicyConfig
+from ..guidance.control.tracking import clamp_angle_to_ref, coast_aero_nose
+from ..guidance.control.tuning import (
+    LandingTuning,
+    LandingTuningConfig,
+    derive_landing_tuning,
+)
+from ..guidance.dynamics.ballistics import BallisticModel
+from ..guidance.modes.landing import VerticalLandingConfig
+from ..guidance.plan import TerminalTarget
 from ..specs import BodySpec, DragSpec
 from ..types import FlightState
-from .ballistics import predict_ballistic_apogee, propagate_ballistic_for
-from .constraints import FlightEnvelope, PropulsionConstraints, VehicleCapabilities
-from .plan import TerminalTarget
 
 
 class HopMode(StrEnum):
@@ -32,7 +47,7 @@ class HopMode(StrEnum):
 
 
 class HopPhase(StrEnum):
-    """Mission phases for :class:`~recovery.guidance.grasshopper.GrasshopperMission`."""
+    """Mission phases for :class:`~recovery.missions.grasshopper.GrasshopperMission`."""
 
     PRELAUNCH = "prelaunch"
     PAD_CLEAR = "pad_clear"
@@ -46,14 +61,9 @@ class HopPhase(StrEnum):
     ABORT = "abort"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GrasshopperConfig:
-    """Mission goals, constraints, and dimensionless adaptive policy knobs.
-
-    Vehicle-dependent scales (gains, pad-clear height/throttle, terminal gate,
-    flare height, tilt margin, MECO target, and relight trigger) are derived
-    automatically from live telemetry and planetary specs.
-    """
+    """Mission goals, constraints, and dimensionless adaptive policy knobs."""
 
     # Mission goals
     mode: HopMode = HopMode.CONTINUOUS
@@ -72,69 +82,30 @@ class GrasshopperConfig:
 
     # Dimensionless policy ratios
     throttle_margin: float = 0.05
-    """Throttle safety margin reserved for closed-loop tracking & aero/altitude loss."""
-
     liftoff_twr: float = 1.35
-    """Target initial thrust-to-weight ratio during pad clearance."""
-
     pad_clear_lengths: float = 2.0
-    """Vertical clearance above pad before tilting, in vehicle lengths."""
-
     damping_ratio: float = 0.90
-    """Closed-loop damping ratio for pole-placed tracking/hover controllers."""
-
     bandwidth_separation: float = 4.5
-    """Ratio of actuator response bandwidth to outer-loop position bandwidth."""
-
     feedback_authority_fraction: float = 0.45
-    """Fraction of net acceleration authority reserved for tracking feedback."""
-
     terminal_decel_fraction: float = 0.25
-    """Fraction of vertical braking authority / g used in terminal flare."""
-
     braking_safety_factor: float = 0.78
-    """Conservative fraction of planned braking accel used by emergency relight."""
-
     glide_slope_relight_fraction: float = 0.80
-    """Fraction of glide-slope cone boundary triggering early lateral relight."""
-
     relight_throttle_fraction: float = 0.55
-    """Normalized optimal-plan ignition throttle threshold for hover-capable relight."""
 
     # Actuator / solver timings
     gear_deploy_lead_time: float = 4.0
-    """Estimated time-to-touchdown at which landing legs begin deploying (s)."""
-
     touchdown_debounce_s: float = 0.15
-    """Continuous ground-contact duration before engine cutoff (hover-capable, s)."""
-
     settle_duration: float = 1.5
-    """Hold upright at zero throttle after touchdown before ``COMPLETE`` (s)."""
-
     replan_period: float = 0.25
-    """MPC background replanning interval (s)."""
-
     n_steps: int = 21
-    """Number of OpenSCvx PDG transcription nodes per horizon."""
 
     # Optional vehicle metadata / explicit overrides
     vessel_length: float | None = None
-    """Optional overall vehicle length (m); inferred from pad CoM height if omitted."""
-
     autopilot_smoothing_s: float | None = None
-    """Optional server-side autopilot smoothing time (s); derived from torque/MOI if omitted."""
-
     powered_pitch_torque_nm: float | None = None
-    """Optional analytical powered pitch/yaw torque (N*m) used when on-pad telemetry reports 0."""
-
     pad_clear_height: float | None = None
-    """Optional explicit vertical pad-clearance height override (m)."""
-
     terminal_handoff_alt: float | None = None
-    """Optional explicit terminal alignment gate altitude override (m)."""
-
     center_thrust_fraction: float | None = None
-    """Optional fraction of full thrust retained in center-engine-only mode (0..1)."""
 
     def __post_init__(self) -> None:
         if self.hop_altitude <= 20.0:
@@ -183,124 +154,58 @@ class GrasshopperConfig:
                 f"{self.center_thrust_fraction}"
             )
 
+    def tuning_config(self) -> LandingTuningConfig:
+        """Build the reusable config for :func:`derive_landing_tuning`."""
+        return LandingTuningConfig(
+            propulsion=self.propulsion,
+            envelope=self.envelope,
+            throttle_margin=self.throttle_margin,
+            damping_ratio=self.damping_ratio,
+            bandwidth_separation=self.bandwidth_separation,
+            feedback_authority_fraction=self.feedback_authority_fraction,
+            terminal_decel_fraction=self.terminal_decel_fraction,
+            replan_period=self.replan_period,
+            vessel_length=self.vessel_length,
+            autopilot_smoothing_s=self.autopilot_smoothing_s,
+            powered_pitch_torque_nm=self.powered_pitch_torque_nm,
+            terminal_handoff_alt=self.terminal_handoff_alt,
+            center_thrust_fraction=self.center_thrust_fraction,
+        )
 
-@dataclass(frozen=True)
+    def landing_config(self) -> VerticalLandingConfig:
+        """Build the reusable config for :class:`VerticalLandingMode`."""
+        return VerticalLandingConfig(
+            tuning=self.tuning_config(),
+            braking_safety_factor=self.braking_safety_factor,
+            glide_slope_relight_fraction=self.glide_slope_relight_fraction,
+            relight_throttle_fraction=self.relight_throttle_fraction,
+            gear_deploy_lead_time=self.gear_deploy_lead_time,
+            touchdown_debounce_s=self.touchdown_debounce_s,
+            settle_duration=self.settle_duration,
+            n_steps=self.n_steps,
+            max_h_gate=0.25 * float(self.hop_altitude),
+            default_h_ref_for_mass=float(self.hop_altitude),
+        )
+
+    def cluster_policy_config(self) -> ClusterPolicyConfig:
+        """Build the mission-agnostic config for :class:`EngineClusterPolicy`."""
+        return self.landing_config().cluster_policy_config()
+
+    def relight_config(self) -> RelightConfig:
+        """Build the mission-agnostic config for :func:`evaluate_coast_relight`."""
+        return self.landing_config().relight_config()
+
+
+@dataclass(frozen=True, slots=True)
 class DerivedMissionParams:
-    """All dimensional control/sizing parameters derived from vehicle physics."""
+    """Grasshopper-specific sizing bundled with derived :class:`LandingTuning`."""
 
-    capabilities: VehicleCapabilities
-    vessel_length: float
+    tuning: LandingTuning
     pad_clear_height: float
     pad_clear_throttle: float
-    cmd_max_tilt_deg: float
-    plan_max_tilt_deg: float
-    h_gate: float
-    v_gate: float
-    a_term: float
-    h_flare: float
-    t_term_est: float
-    replan_min_tgo: float
-    kp_xy: float
-    kd_xy: float
-    kp_z: float
-    kd_z: float
-    max_fb_xy: float
-    max_fb_z: float
-    hover_kp_xy: float
-    hover_kd_xy: float
-    hover_kp_z: float
-    hover_kd_z: float
-    terminal_kz: float
-    terminal_kp_xy: float
-    terminal_kd_xy: float
-    terminal_entry_tilt_deg: float
     meco_target: TerminalTarget | None
     meco_h_agl: float
     meco_t_up: float
-
-
-def compute_gate_params(
-    caps: VehicleCapabilities,
-    cfg: GrasshopperConfig,
-    *,
-    center_engine_only: bool = False,
-    h_ref_for_mass: float | None = None,
-) -> tuple[float, float, float, float, float]:
-    """Derive ``(a_term, h_flare, v_gate, h_gate, t_term_est)`` from live physics."""
-    v_td = float(cfg.envelope.touchdown_speed)
-    if caps.can_hover:
-        a_term_cap = max(0.60 * caps.a_brake_max, 0.02 * caps.gravity)
-        a_term = min(
-            max(
-                min(0.30 * caps.a_brake_plan, 0.25 * caps.gravity),
-                min(0.12 * caps.gravity, a_term_cap),
-            ),
-            a_term_cap,
-        )
-        t_flare = max(2.0 * caps.tau_att, 2.5 * caps.tau_thr, 2.5)
-        h_flare = v_td * t_flare
-        t_decel = max(3.5 * caps.tau_att, 3.5)
-        v_gate = v_td + a_term * t_decel
-        h_gate = h_flare + (v_gate * v_gate - v_td * v_td) / (2.0 * a_term)
-    else:
-        a_up_min = max(caps.a_min_plan - caps.gravity, 0.0)
-        a_term = a_up_min + 0.35 * max(caps.a_brake_plan - a_up_min, 0.1 * caps.gravity)
-        h_flare = 0.0
-        t_decel = max(2.5 * caps.tau_att, 1.5)
-        v_gate = v_td + a_term * t_decel
-        h_gate = (v_gate * v_gate - v_td * v_td) / (2.0 * a_term)
-
-        f_c = cfg.center_thrust_fraction
-        if f_c is not None and not center_engine_only:
-            h_ref = (
-                float(cfg.hop_altitude)
-                if h_ref_for_mass is None
-                else max(float(h_ref_for_mass), 0.0)
-            )
-            dv_est = math.sqrt(2.0 * caps.gravity * h_ref)
-            m_land_est = max(
-                caps.mass * math.exp(-dv_est / max(caps.exhaust_velocity, 500.0)),
-                caps.dry_mass,
-            )
-            t_center = caps.available_thrust * float(f_c)
-            a_min_c = cfg.propulsion.min_throttle * t_center / m_land_est
-            a_max_c = (
-                cfg.propulsion.max_throttle
-                * t_center
-                * math.cos(math.radians(cfg.envelope.terminal_max_tilt_deg))
-                / m_land_est
-            )
-            a_brake_c_term = a_max_c - caps.gravity
-            if a_min_c < 0.90 * caps.gravity and a_brake_c_term >= 0.05 * caps.gravity:
-                u_hover_c = caps.gravity * m_land_est / max(t_center, 1e-6)
-                tau_ramp = (
-                    max(u_hover_c - cfg.propulsion.min_throttle, 0.0)
-                    / cfg.propulsion.max_throttle_rate
-                )
-                dv_ramp = 0.5 * max(caps.gravity - a_min_c, 0.0) * tau_ramp
-                v_gate = max(2.0 * v_td, 1.6)
-                v_post = v_gate + dv_ramp
-                a_term_c = min(0.55 * a_brake_c_term, 0.25 * caps.gravity)
-                h_flare_c = v_td * max(2.0 * caps.tau_att, 2.5 * caps.tau_thr, 2.5)
-                dh_ramp = (v_gate + 0.5 * dv_ramp) * tau_ramp
-                h_gate = (
-                    h_flare_c
-                    + dh_ramp
-                    + max(v_post * v_post - v_td * v_td, 0.0) / (2.0 * max(a_term_c, 0.1))
-                )
-
-    if cfg.terminal_handoff_alt is not None:
-        h_gate = max(float(cfg.terminal_handoff_alt), h_flare + 1.0)
-        v_gate = math.sqrt(v_td * v_td + 2.0 * a_term * max(h_gate - h_flare, 0.0))
-
-    max_h_gate = 0.25 * float(cfg.hop_altitude)
-    if h_gate > max_h_gate:
-        h_gate = max_h_gate
-        h_flare = min(h_flare, 0.5 * h_gate)
-        v_gate = math.sqrt(v_td * v_td + 2.0 * a_term * max(h_gate - h_flare, 0.0))
-
-    t_term_est = (v_gate - v_td) / max(a_term, 0.1) + h_flare / max(v_td, 0.1)
-    return a_term, h_flare, v_gate, h_gate, t_term_est
 
 
 def solve_vz_for_apogee(
@@ -320,13 +225,12 @@ def solve_vz_for_apogee(
     lo = 0.0
     hi = math.sqrt(2.0 * gravity * dh) * 1.8 + 5.0
     r_m = np.array([0.0, 0.0, float(pad_z) + float(h_meco)], dtype=float)
+    ballistics = BallisticModel.from_specs(body, drag)
     t_up = 0.0
     for _ in range(28):
         mid = 0.5 * (lo + hi)
         v_m = np.array([0.0, 0.0, mid], dtype=float)
-        ap_agl, _, t_ap = predict_ballistic_apogee(
-            body, drag, r_m, v_m, mass, pad_z, dt=0.1
-        )
+        ap_agl, _, t_ap = ballistics.predict_apogee(r_m, v_m, mass, pad_z, dt=0.1)
         t_up = t_ap
         if ap_agl < target_alt:
             lo = mid
@@ -443,12 +347,11 @@ def compute_meco_target(
 
     v_xy = _clamp_vxy(delta_xy / t_eff)
     r_meco_xy = launch_xy + 0.5 * v_xy * t_boost
+    ballistics = BallisticModel.from_specs(body, drag)
     for _ in range(2):
         r0 = np.array([r_meco_xy[0], r_meco_xy[1], pad_z + h_meco], dtype=float)
         v0 = np.array([v_xy[0], v_xy[1], vz_meco], dtype=float)
-        r_end, v_end = propagate_ballistic_for(
-            body, drag, r0, v0, caps.mass, t_coast_est, dt=0.2
-        )
+        r_end, v_end = ballistics.propagate_for(r0, v0, caps.mass, t_coast_est, dt=0.2)
         r_pred_xy = r_end[:2] + 0.35 * v_end[:2] * t_burn_est
         err_xy = dest_xy - r_pred_xy
         v_xy = _clamp_vxy(v_xy + err_xy / t_eff)
@@ -474,77 +377,28 @@ def derive_mission_params(
     h_ref_for_mass: float | None = None,
     powered_pitch_torque_nm: float | None = None,
 ) -> DerivedMissionParams:
-    """Derive all dimensional mission parameters from live vehicle specs."""
-    caps = VehicleCapabilities.from_state(
+    """Derive Grasshopper pad-clear, MECO, and reusable :class:`LandingTuning`."""
+    tuning = derive_landing_tuning(
         body,
         state,
-        cfg.propulsion,
-        cfg.envelope,
-        throttle_margin=cfg.throttle_margin,
-        autopilot_smoothing_s=cfg.autopilot_smoothing_s,
-        powered_pitch_torque_nm=(
-            cfg.powered_pitch_torque_nm
-            if powered_pitch_torque_nm is None
-            else powered_pitch_torque_nm
-        ),
+        cfg.tuning_config(),
+        pad_z=pad_z,
+        center_engine_only=center_engine_only,
+        h_ref_for_mass=(cfg.hop_altitude if h_ref_for_mass is None else h_ref_for_mass),
+        max_h_gate=0.25 * float(cfg.hop_altitude),
+        powered_pitch_torque_nm=powered_pitch_torque_nm,
     )
-    vessel_length = (
-        max(float(cfg.vessel_length), 1.0)
-        if cfg.vessel_length is not None
-        else max(2.0 * max(pad_z, 1.0), 2.0)
-    )
+    caps = tuning.capabilities
     pad_clear_raw = (
         float(cfg.pad_clear_height)
         if cfg.pad_clear_height is not None
-        else cfg.pad_clear_lengths * vessel_length
+        else cfg.pad_clear_lengths * tuning.vessel_length
     )
     pad_clear_height = min(max(pad_clear_raw, 1.0), 0.25 * cfg.hop_altitude)
-
     raw_clear_thr = cfg.liftoff_twr * caps.gravity * caps.mass / caps.available_thrust
     pad_clear_throttle = min(
         max(raw_clear_thr, cfg.propulsion.min_throttle),
         cfg.propulsion.max_throttle,
-    )
-
-    a_term, h_flare, v_gate, h_gate, t_term_est = compute_gate_params(
-        caps,
-        cfg,
-        center_engine_only=center_engine_only,
-        h_ref_for_mass=h_ref_for_mass,
-    )
-    replan_min_tgo = max(3.0 * caps.tau_att, 2.0 * cfg.replan_period + 0.5)
-
-    zeta = cfg.damping_ratio
-    wn_xy = min(
-        1.0 / (cfg.bandwidth_separation * caps.tau_att),
-        math.sqrt(2.0 * max(caps.a_lat_plan, 0.1 * caps.gravity) / max(vessel_length, 2.0)),
-    )
-    wn_z = 1.0 / (cfg.bandwidth_separation * max(caps.tau_thr, 0.12))
-
-    kp_xy = wn_xy * wn_xy
-    kd_xy = 2.0 * zeta * wn_xy
-    kp_z = wn_z * wn_z
-    kd_z = 2.0 * zeta * wn_z
-    max_fb_xy = cfg.feedback_authority_fraction * max(caps.a_lat_plan, 0.1 * caps.gravity)
-    max_fb_z = cfg.feedback_authority_fraction * max(
-        caps.a_brake_max, caps.a_nom - caps.a_min, 0.2 * caps.gravity
-    )
-
-    h_wn_xy = 0.80 * wn_xy
-    h_wn_z = 0.85 * wn_z
-    t_wn_xy = 0.75 * wn_xy
-    slew_term_budget = (
-        0.5
-        * caps.cmd_max_angular_rate_deg_s
-        * max(t_term_est - 2.0 * caps.tau_att, 0.0)
-    )
-    term_entry_tilt = min(
-        caps.cmd_max_tilt_deg,
-        max(
-            2.5 * cfg.envelope.terminal_max_tilt_deg,
-            cfg.envelope.terminal_max_tilt_deg + 2.0,
-        ),
-        cfg.envelope.terminal_max_tilt_deg + slew_term_budget,
     )
 
     meco_target: TerminalTarget | None = None
@@ -559,38 +413,167 @@ def derive_mission_params(
             pad_z=pad_z,
             pad_clear_height=pad_clear_height,
             pad_clear_throttle=pad_clear_throttle,
-            h_gate=h_gate,
+            h_gate=tuning.h_gate,
             launch_pos=launch_pos,
         )
 
     return DerivedMissionParams(
-        capabilities=caps,
-        vessel_length=vessel_length,
+        tuning=tuning,
         pad_clear_height=pad_clear_height,
         pad_clear_throttle=pad_clear_throttle,
-        cmd_max_tilt_deg=caps.cmd_max_tilt_deg,
-        plan_max_tilt_deg=caps.plan_max_tilt_deg,
-        h_gate=h_gate,
-        v_gate=v_gate,
-        a_term=a_term,
-        h_flare=h_flare,
-        t_term_est=t_term_est,
-        replan_min_tgo=replan_min_tgo,
-        kp_xy=kp_xy,
-        kd_xy=kd_xy,
-        kp_z=kp_z,
-        kd_z=kd_z,
-        max_fb_xy=max_fb_xy,
-        max_fb_z=max_fb_z,
-        hover_kp_xy=h_wn_xy * h_wn_xy,
-        hover_kd_xy=2.0 * zeta * h_wn_xy,
-        hover_kp_z=h_wn_z * h_wn_z,
-        hover_kd_z=2.0 * zeta * h_wn_z,
-        terminal_kz=2.0 * wn_z,
-        terminal_kp_xy=t_wn_xy * t_wn_xy,
-        terminal_kd_xy=2.0 * zeta * t_wn_xy,
-        terminal_entry_tilt_deg=term_entry_tilt,
         meco_target=meco_target,
         meco_h_agl=meco_h_agl,
         meco_t_up=meco_t_up,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class AscentMecoDecision:
+    """Result of evaluating MECO and pre-MECO aero alignment during ascent."""
+
+    meco_due: bool
+    meco_nose: Vec3
+    override_nose: Vec3 | None = None
+    tilt_override: float | None = None
+
+
+def evaluate_ascent_meco(
+    *,
+    config: GrasshopperConfig,
+    derived: DerivedMissionParams,
+    ballistics: BallisticModel,
+    has_drag: bool,
+    ascent_target: TerminalTarget,
+    ascent_has_error: bool,
+    state: FlightState,
+    pos: np.ndarray,
+    vel: np.ndarray,
+    h_agl: float,
+    pad_z: float,
+    rem: float,
+    cmd_throttle: float,
+    cmd_nose: Vec3,
+) -> AscentMecoDecision:
+    """Evaluate MECO cutoff and high-q prograde settle for ``COAST_RELIGHT``."""
+    tuning = derived.tuning
+    pred_apogee_agl = h_agl
+    if float(vel[2]) > 0.0:
+        pred_apogee_agl, _, _ = ballistics.predict_apogee(
+            pos, vel, float(state.mass), pad_z, dt=0.1
+        )
+    lat_err = float(
+        np.linalg.norm(pos[:2] - np.asarray(ascent_target.position[:2], dtype=float))
+    )
+    lat_tol = max(0.5 * tuning.vessel_length, 8.0)
+    lat_spd_err = (
+        vel[:2]
+        if ascent_target.velocity is None
+        else vel[:2] - np.asarray(ascent_target.velocity[:2], dtype=float)
+    )
+    t_coast_ref = max(2.0 * derived.meco_t_up, 5.0)
+    lat_spd_tol = min(
+        max(0.35 * tuning.capabilities.a_lat_plan * 2.0, 1.5),
+        max(15.0 / t_coast_ref, 1.5),
+    )
+    high_alt = derived.meco_h_agl >= 1500.0
+    caps_a = tuning.capabilities
+    in_high_q_ascent = (
+        has_drag and ballistics.density_at(pos) > 1e-5 and float(vel[2]) > 60.0
+    )
+    if in_high_q_ascent:
+        t_lead_asc = min(caps_a.autopilot_smoothing_s + 0.5 * caps_a.tau_att, 0.75)
+        vel_meco_lead = vel + ballistics.accel(pos, vel, float(state.mass)) * t_lead_asc
+        meco_nose: Vec3 = coast_aero_nose(
+            vel_meco_lead, max_tilt_deg=0.75 * tuning.plan_max_tilt_deg
+        )
+    else:
+        meco_nose = (0.0, 0.0, 1.0)
+    lat_spd_ok = (
+        True
+        if (caps_a.can_hover or high_alt)
+        else float(np.linalg.norm(lat_spd_err)) <= lat_spd_tol
+    )
+    meco_due = (
+        (
+            h_agl >= 0.80 * derived.meco_h_agl
+            and pred_apogee_agl >= config.hop_altitude
+            and lat_err <= lat_tol
+            and lat_spd_ok
+        )
+        or (
+            pred_apogee_agl >= config.hop_altitude * 1.03
+            and h_agl >= derived.pad_clear_height
+        )
+        or (
+            rem <= 0.15
+            and (
+                caps_a.can_hover
+                or (pred_apogee_agl >= config.hop_altitude and lat_spd_ok)
+            )
+        )
+        or (h_agl >= config.hop_altitude and float(vel[2]) <= 0.0)
+    )
+    if meco_due:
+        return AscentMecoDecision(meco_due=True, meco_nose=meco_nose)
+
+    if caps_a.can_hover or high_alt or lat_spd_ok:
+        aoa_cap_plan = min(
+            0.5 * tuning.plan_max_tilt_deg,
+            2.0 * config.envelope.terminal_max_tilt_deg,
+        )
+        t_settle_meco = (
+            max(
+                aoa_cap_plan / max(caps_a.cmd_max_angular_rate_deg_s, 1.0)
+                + 2.5 * caps_a.tau_att,
+                3.5 * caps_a.tau_att,
+                2.0,
+            )
+            if high_alt
+            else max(3.0 * caps_a.tau_att, 1.5)
+        )
+        if pred_apogee_agl >= config.hop_altitude:
+            t_meco_kin = 0.0
+        elif float(vel[2]) > 5.0:
+            a_thr_est = max(
+                cmd_throttle * caps_a.available_thrust / max(float(state.mass), 1.0),
+                caps_a.a_min,
+            )
+            dh_apo_dt = float(vel[2]) * (a_thr_est / max(caps_a.gravity, 0.1))
+            t_meco_kin = (config.hop_altitude - pred_apogee_agl) / max(dh_apo_dt, 1.0)
+        else:
+            t_meco_kin = float("inf")
+        t_rem_meco = min(rem, t_meco_kin) if not ascent_has_error else t_meco_kin
+        near_meco_xy = lat_err <= lat_tol and (
+            t_rem_meco <= t_settle_meco
+            or pred_apogee_agl >= 0.94 * config.hop_altitude
+        )
+        if (
+            (high_alt and t_rem_meco <= t_settle_meco)
+            or near_meco_xy
+            or pred_apogee_agl >= 0.98 * config.hop_altitude
+        ):
+            tilt_ov = min(
+                tuning.cmd_max_tilt_deg,
+                max(
+                    config.envelope.terminal_max_tilt_deg,
+                    tilt_angle_deg(meco_nose) + 0.5,
+                ),
+            )
+            return AscentMecoDecision(
+                meco_due=False,
+                meco_nose=meco_nose,
+                override_nose=meco_nose,
+                tilt_override=tilt_ov,
+            )
+        if high_alt and in_high_q_ascent:
+            aoa_cap = (
+                config.envelope.terminal_max_tilt_deg
+                if ascent_has_error
+                else aoa_cap_plan
+            )
+            return AscentMecoDecision(
+                meco_due=False,
+                meco_nose=meco_nose,
+                override_nose=clamp_angle_to_ref(cmd_nose, meco_nose, aoa_cap),
+            )
+    return AscentMecoDecision(meco_due=False, meco_nose=meco_nose)

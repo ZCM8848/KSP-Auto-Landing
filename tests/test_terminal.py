@@ -3,8 +3,8 @@
 import numpy as np
 import pytest
 
+from recovery.guidance.control.terminal import PolynomialTerminalGuidance
 from recovery.guidance.plan import TerminalTarget
-from recovery.guidance.terminal import PolynomialTerminalGuidance
 from recovery.types import FlightState, Quaternion, Situation, Vector3
 
 

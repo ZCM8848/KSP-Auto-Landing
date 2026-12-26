@@ -38,8 +38,9 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.integrate import solve_ivp
 
-from recovery.guidance.aerodynamics import LiftDragModel, LiftTableModel
-from recovery.guidance.control import (
+from recovery.guidance.dynamics.aerodynamics import LiftDragModel, LiftTableModel
+from recovery.guidance.dynamics.predictor import ImpactResult
+from recovery.guidance.dynamics.schedule import (
     ConstantThrottle,
     ControlSegment,
     FixedNose,
@@ -48,7 +49,6 @@ from recovery.guidance.control import (
     TriggerKind,
     VirtualControl,
 )
-from recovery.guidance.controlled import ImpactResult
 from recovery.specs import BodySpec
 from recovery.types import Vector3
 

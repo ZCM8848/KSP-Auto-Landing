@@ -24,7 +24,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "recovery" = ["py.typed"]
-"recovery.guidance" = ["assets/*"]
+"recovery.guidance.planning" = ["assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

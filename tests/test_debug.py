@@ -47,14 +47,14 @@ def test_trajectory_create_update_clear(monkeypatch: pytest.MonkeyPatch) -> None
         assert len(client.drawing.lines) == 3
         proxy.trajectory([(0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 0, 0)], name="predicted")
         assert len(client.drawing.lines) == 3
-        assert proxy.trajectory("predicted") is traj
+        assert proxy.get_trajectory("predicted") is traj
         assert proxy.trajectories == {"predicted": traj}
         proxy.trajectory([(0, 0, 0), (5, 5, 5)], name="predicted")
         live = [line for line in client.drawing.lines if not line.removed]
         assert len(live) == 1
         proxy.clear("predicted")
         assert [line for line in client.drawing.lines if not line.removed] == []
-        assert proxy.trajectory("predicted") is None
+        assert proxy.get_trajectory("predicted") is None
 
 
 def test_trajectory_numpy_input(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -111,13 +111,12 @@ def test_unknown_frame(monkeypatch: pytest.MonkeyPatch) -> None:
             booster.debug.reference_frame(frame_name="bogus")
 
 
-def test_trajectory_requires_name(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_get_trajectory_missing_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
     _connect(monkeypatch, FakeVessel(name="Booster 1"))
     with ConnectionManager() as km:
         booster = km.add_booster("b1", "Booster 1")
         km.enable_debug()
-        with pytest.raises(ValueError):
-            booster.debug.trajectory([(0, 0, 0), (1, 1, 1)])
+        assert booster.debug.get_trajectory("missing") is None
 
 
 def test_target_required_before_draw(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -202,17 +203,14 @@ def test_pdg_slew_rate_and_terminal_hold() -> None:
         plan_tilt_margin_deg=2.5,
         max_angular_rate_deg_s=3.5,
     )
-    state = _state((112.0, -79.0, 586.0), (-16.5, 11.8, -99.0), mass=63500.0)
-    state = FlightState(
-        **{
-            **state.__dict__,
-            "available_thrust": 2_024_572.5,
-            "max_thrust": 2_024_572.5,
-            "max_vacuum_thrust": 2_146_000.0,
-            "specific_impulse": 334.0,
-            "max_acceleration": 2_024_572.5 / 63500.0,
-            "dry_mass": 20133.1,
-        }
+    state = replace(
+        _state((112.0, -79.0, 586.0), (-16.5, 11.8, -99.0), mass=63500.0),
+        available_thrust=2_024_572.5,
+        max_thrust=2_024_572.5,
+        max_vacuum_thrust=2_146_000.0,
+        specific_impulse=334.0,
+        max_acceleration=2_024_572.5 / 63500.0,
+        dry_mass=20133.1,
     )
     target = TerminalTarget((0.0, 0.0, 29.9), (0.0, 0.0, -6.6))
 
@@ -268,15 +266,12 @@ def test_pdg_accel_bias_extreme_twr_and_numba_ballistics() -> None:
         body_radius=1737400.0,
         surface_gravity=1.625,
     )
-    state = _state((100.0, 0.0, 900.0), (0.0, 0.0, -35.0), mass=4600.0)
-    state = FlightState(
-        **{
-            **state.__dict__,
-            "dry_mass": 1500.0,
-            "available_thrust": 5000.0 * 1.625 * 4.0,
-            "max_thrust": 5000.0 * 1.625 * 4.0,
-            "specific_impulse": 315.0,
-        }
+    state = replace(
+        _state((100.0, 0.0, 900.0), (0.0, 0.0, -35.0), mass=4600.0),
+        dry_mass=1500.0,
+        available_thrust=5000.0 * 1.625 * 4.0,
+        max_thrust=5000.0 * 1.625 * 4.0,
+        specific_impulse=315.0,
     )
     target = TerminalTarget((0.0, 0.0, 15.0), (0.0, 0.0, -3.0))
     sol = PdgSolver(lunar, None, config=PdgConfig(n_nodes=21)).solve(

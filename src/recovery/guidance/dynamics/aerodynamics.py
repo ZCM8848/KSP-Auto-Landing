@@ -22,7 +22,7 @@ from math import acos
 import numpy as np
 from numpy.typing import NDArray
 
-from ..specs import DragSpec
+from ...specs import DragSpec
 
 Vec3 = tuple[float, float, float]
 

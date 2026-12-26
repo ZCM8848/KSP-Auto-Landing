@@ -11,6 +11,16 @@ from ..types import FlightState
 from .control import VesselControls
 from .debug import DebugProxy
 from .exceptions import DebugNotEnabled, TargetNotRegistered
+from .inspection import (
+    BodyInfo,
+    arm_engines,
+    probe_center_engine_action_group,
+    sample_body_info,
+    sample_part_count,
+    sample_powered_pitch_torque,
+    sample_surface_coordinates,
+    sample_vessel_length,
+)
 from .sampling import sample_body_spec, sample_drag_spec
 
 if TYPE_CHECKING:
@@ -131,6 +141,38 @@ class VesselHandle:
         """
         return float(self._connection.client.space_center.ut)
 
+    def body_info(self) -> BodyInfo:
+        """Return lightweight planetary metadata for this vessel's body."""
+        return sample_body_info(self._vessel)
+
+    def surface_coordinates(self) -> tuple[float, float]:
+        """Return current ``(latitude_deg, longitude_deg)`` in the surface frame."""
+        return sample_surface_coordinates(self._vessel)
+
+    def part_count(self) -> int:
+        """Return the vessel's current part count."""
+        return sample_part_count(self._vessel)
+
+    def arm_engines(self, *, timeout: float = 5.0) -> FlightState:
+        """Activate all fuelled engines at zero throttle and wait until settled."""
+        return arm_engines(self._vessel, self._controls, self.snapshot, timeout=timeout)
+
+    def probe_center_engine_action_group(
+        self, ag: int, full_thrust: float
+    ) -> tuple[float | None, bool | None]:
+        """Probe action group *ag* at zero throttle to detect center-engine ratio."""
+        return probe_center_engine_action_group(
+            self._vessel, self._controls, self.snapshot, ag, full_thrust
+        )
+
+    def sample_vessel_length(self, surface_altitude: float) -> float | None:
+        """Estimate physical standing height immune to plume/FX bounding boxes."""
+        return sample_vessel_length(self._vessel, surface_altitude)
+
+    def sample_powered_pitch_torque(self) -> float | None:
+        """Estimate pitch/yaw torque (N·m) from engine gimbal and reaction wheels."""
+        return sample_powered_pitch_torque(self._vessel)
+
     def frame(self, name: str = "target") -> Any:
         """Return a kRPC reference frame handle by name.
 
@@ -180,7 +222,7 @@ class VesselHandle:
         beta_ref_speed: float = 300.0,
     ) -> tuple[BodySpec, DragSpec]:
         """One-shot sample of the specs needed to build a
-        :class:`~recovery.guidance.ControlledPredictor`.
+        :class:`~recovery.guidance.dynamics.ControlledPredictor`.
 
         The body spec is the cached :attr:`body_spec`; only the drag spec is
         sampled here.  *mass* defaults to the vessel's current mass.  Requires

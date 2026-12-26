@@ -2,6 +2,8 @@
 
 from .clock import FramePacer
 from .ksp import (
+    AsyncDebugDrawer,
+    BodyInfo,
     ConnectionManager,
     DebugLine,
     DebugMarker,
@@ -16,6 +18,8 @@ from .ksp import (
 )
 
 __all__ = [
+    "AsyncDebugDrawer",
+    "BodyInfo",
     "FramePacer",
     "ConnectionManager",
     "VesselHandle",

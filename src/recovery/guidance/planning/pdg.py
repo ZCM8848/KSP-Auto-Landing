@@ -31,19 +31,37 @@ from __future__ import annotations
 
 import logging
 import math
-import queue
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any
 
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
-from ..specs import BodySpec, DragSpec
-from ..types import FlightState
-from .constraints import FlightEnvelope, PropulsionConstraints
-from .plan import Plan, TerminalTarget
+from ...specs import BodySpec, DragSpec
+from ...types import FlightState
+from ..constraints import FlightEnvelope, PropulsionConstraints
+from ..plan import Plan, TerminalTarget
+from .service import (
+    PdgPlanner,
+    PdgPlannerProtocol,
+    PdgSolverProtocol,
+    PdgSolveService,
+    PdgSolveStats,
+)
+
+__all__ = [
+    "G0",
+    "PdgConfig",
+    "PdgPlanner",
+    "PdgPlannerProtocol",
+    "PdgSolution",
+    "PdgSolveService",
+    "PdgSolveStats",
+    "PdgSolver",
+    "PdgSolverProtocol",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -150,7 +168,7 @@ class PdgConfig:
             raise ValueError(f"unsupported backend {self.backend!r}")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PdgSolution:
     """Result of one OpenSCvx 3-DOF PDG solve."""
 
@@ -162,42 +180,6 @@ class PdgSolution:
     converged: bool = True
     slack_violation: float = 0.0
     slew_violation: float = 0.0
-
-
-class PdgPlannerProtocol(Protocol):
-    """Solver-agnostic asynchronous planner interface consumed by missions."""
-
-    def start(self) -> None: ...
-
-    def stop(self) -> None: ...
-
-    def reset(self) -> None: ...
-
-    def refresh(
-        self,
-        state: FlightState,
-        *,
-        target: TerminalTarget,
-        available_thrust: float | None = None,
-        isp: float | None = None,
-        dry_mass: float | None = None,
-        tf_hint: float | None = None,
-        accel_bias: np.ndarray | None = None,
-        use_warm_start: bool = True,
-    ) -> None: ...
-
-    def latest_plan(self) -> Plan | None: ...
-
-    def latest_solution(self) -> PdgSolution | None: ...
-
-    @property
-    def last_error(self) -> str | None: ...
-
-    @property
-    def is_busy(self) -> bool: ...
-
-    @property
-    def solve_count(self) -> int: ...
 
 
 _TemplateKey = tuple[
@@ -428,6 +410,27 @@ def _template_key(config: PdgConfig) -> _TemplateKey:
     )
 
 
+def _extract_template_defaults(
+    prob: Any,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, slice | None]:
+    """Extract initial buffer templates from an initialized OpenSCvx ``Problem``."""
+    default_state_fn = getattr(prob, "_default_state", None)
+    if not callable(default_state_fn):
+        raise RuntimeError(
+            "OpenSCvx Problem does not expose '_default_state()'; "
+            "check installed openscvx version compatibility"
+        )
+    default_state = default_state_fn()
+    td_slice = getattr(prob.settings.sim, "time_dilation_slice", None)
+    return (
+        np.asarray(default_state.x_init_pin, dtype=np.float64).copy(),
+        np.asarray(default_state.x_term_pin, dtype=np.float64).copy(),
+        np.asarray(default_state.x, dtype=np.float64).copy(),
+        np.asarray(default_state.u, dtype=np.float64).copy(),
+        td_slice,
+    )
+
+
 def _get_template(config: PdgConfig) -> _TemplateEntry:
     key = _template_key(config)
     with _CACHE_LOCK:
@@ -436,15 +439,14 @@ def _get_template(config: PdgConfig) -> _TemplateEntry:
             return entry
         prob = _build_nondim_problem(config)
         prob.initialize()
-        default_state = prob._default_state()
-        td_slice = getattr(prob.settings.sim, "time_dilation_slice", None)
+        x_init, x_term, x_guess, u_guess, td_slice = _extract_template_defaults(prob)
         entry = _TemplateEntry(
             problem=prob,
             slices=dict(prob.slices),
-            default_x_init=np.asarray(default_state.x_init_pin, dtype=np.float64).copy(),
-            default_x_term=np.asarray(default_state.x_term_pin, dtype=np.float64).copy(),
-            default_x_guess=np.asarray(default_state.x, dtype=np.float64).copy(),
-            default_u_guess=np.asarray(default_state.u, dtype=np.float64).copy(),
+            default_x_init=x_init,
+            default_x_term=x_term,
+            default_x_guess=x_guess,
+            default_u_guess=u_guess,
             time_dilation_slice=td_slice,
             lock=threading.Lock(),
         )
@@ -749,16 +751,12 @@ class PdgSolver:
             rem = max(previous.duration - elapsed, 0.5)
             tf_nd = float(np.clip(rem / t_ref, _TIME_ND_MIN + 0.01, _TIME_ND_MAX - 0.5))
             ts = np.linspace(elapsed, elapsed + rem, n_nodes)
-            pos_g = np.empty((n_nodes, 3), dtype=np.float64)
-            vel_g = np.empty((n_nodes, 3), dtype=np.float64)
-            mass_g = np.empty((n_nodes, 1), dtype=np.float64)
-            thr_g = np.empty((n_nodes, 3), dtype=np.float64)
-            for k, t_val in enumerate(ts):
-                pk, vk, mk = previous.state_at(float(t_val))
-                pos_g[k] = (pk - rf) / l_ref
-                vel_g[k] = vk / v_ref
-                mass_g[k, 0] = np.clip(mk / m_ref, m_dry_nd, 1.0)
-                thr_g[k] = previous.thrust_at(float(t_val)) / t_max_plan
+            pk, vk, mk = previous.sample_states(ts)
+            tk = previous.sample_thrusts(ts)
+            pos_g = (pk - rf) / l_ref
+            vel_g = vk / v_ref
+            mass_g = np.clip(mk / m_ref, m_dry_nd, 1.0)[:, None]
+            thr_g = tk / t_max_plan
             pos_g[0] = r0_nd
             vel_g[0] = v0_nd
             mass_g[0, 0] = 1.0
@@ -875,184 +873,3 @@ class PdgSolver:
         if reject is not None:
             raise RuntimeError(f"PDG infeasible ({reject})")
         return sol
-
-
-@dataclass
-class _RefreshRequest:
-    state: FlightState
-    target: TerminalTarget
-    available_thrust: float | None
-    isp: float | None
-    dry_mass: float | None
-    tf_hint: float | None
-    accel_bias: np.ndarray | None
-    use_warm_start: bool
-
-
-class PdgPlanner:
-    """Asynchronous background MPC planner wrapping :class:`PdgSolver`."""
-
-    def __init__(self, solver: PdgSolver, *, name: str = "pdg-worker") -> None:
-        self._solver = solver
-        self._name = name
-        self._lock = threading.Lock()
-        self._queue: queue.Queue[_RefreshRequest | None] = queue.Queue()
-        self._pending: _RefreshRequest | None = None
-        self._solving = False
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._latest: PdgSolution | None = None
-        self._last_error: str | None = None
-        self._solve_count = 0
-        self._fail_count = 0
-
-    def __enter__(self) -> PdgPlanner:
-        self.start()
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        self.stop()
-
-    @property
-    def solver(self) -> PdgSolver:
-        return self._solver
-
-    @property
-    def last_error(self) -> str | None:
-        with self._lock:
-            return self._last_error
-
-    @property
-    def solve_count(self) -> int:
-        with self._lock:
-            return self._solve_count
-
-    @property
-    def fail_count(self) -> int:
-        with self._lock:
-            return self._fail_count
-
-    @property
-    def is_busy(self) -> bool:
-        with self._lock:
-            return self._pending is not None or self._solving
-
-    def start(self) -> None:
-        """Start the background solver thread (idempotent)."""
-        with self._lock:
-            if self._thread is not None and self._thread.is_alive():
-                return
-            self._stop.clear()
-            self._thread = threading.Thread(target=self._run, name=self._name, daemon=True)
-            self._thread.start()
-
-    def stop(self) -> None:
-        """Stop the background solver thread cleanly."""
-        self._stop.set()
-        self._queue.put(None)
-        with self._lock:
-            thread = self._thread
-            self._thread = None
-        if thread is not None:
-            thread.join(timeout=2.0)
-
-    def reset(self) -> None:
-        """Discard any pending request, cached solution, and error status."""
-        with self._lock:
-            self._pending = None
-            self._latest = None
-            self._last_error = None
-
-    def refresh(
-        self,
-        state: FlightState,
-        *,
-        target: TerminalTarget,
-        available_thrust: float | None = None,
-        isp: float | None = None,
-        dry_mass: float | None = None,
-        tf_hint: float | None = None,
-        accel_bias: np.ndarray | None = None,
-        use_warm_start: bool = True,
-    ) -> None:
-        """Queue a latest-wins replanning request (non-blocking)."""
-        req = _RefreshRequest(
-            state=state,
-            target=target,
-            available_thrust=available_thrust,
-            isp=isp,
-            dry_mass=dry_mass,
-            tf_hint=tf_hint,
-            accel_bias=None if accel_bias is None else np.asarray(accel_bias, dtype=float).copy(),
-            use_warm_start=use_warm_start,
-        )
-        with self._lock:
-            had_pending = self._pending is not None
-            self._pending = req
-        if not had_pending:
-            self._queue.put(req)
-
-    def wait_idle(self, timeout: float = 5.0) -> bool:
-        """Block until the worker has no pending or active solve."""
-        deadline = time.monotonic() + float(timeout)
-        while self.is_busy and time.monotonic() < deadline:
-            time.sleep(0.002)
-        return not self.is_busy
-
-    def latest_solution(self) -> PdgSolution | None:
-        with self._lock:
-            return self._latest
-
-    def latest_plan(self) -> Plan | None:
-        with self._lock:
-            return None if self._latest is None else self._latest.plan
-
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            try:
-                item = self._queue.get(timeout=0.05)
-            except queue.Empty:
-                continue
-            if item is None or self._stop.is_set():
-                continue
-            with self._lock:
-                req = self._pending
-                self._pending = None
-                prev = None if self._latest is None else self._latest.plan
-                if req is not None:
-                    self._solving = True
-            if req is None:
-                continue
-
-            use_prev = prev if req.use_warm_start else None
-            sol: PdgSolution | None = None
-            err_msg: str | None = None
-            for attempt in range(2):
-                try:
-                    sol = self._solver.solve(
-                        req.state,
-                        target=req.target,
-                        available_thrust=req.available_thrust,
-                        isp=req.isp,
-                        dry_mass=req.dry_mass,
-                        tf_hint=req.tf_hint,
-                        accel_bias=req.accel_bias,
-                        previous=use_prev if attempt == 0 else None,
-                    )
-                    err_msg = None
-                    break
-                except Exception as exc:  # noqa: BLE001
-                    err_msg = f"{type(exc).__name__}: {exc}"
-                    sol = None
-                    if use_prev is None or attempt == 1:
-                        break
-
-            with self._lock:
-                if sol is not None:
-                    self._latest = sol
-                    self._last_error = None if sol.converged else "SCvx not converged"
-                    self._solve_count += 1
-                else:
-                    self._last_error = err_msg or "PDG solve failed"
-                    self._fail_count += 1
-                self._solving = False

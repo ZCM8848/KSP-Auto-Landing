@@ -5,7 +5,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from recovery.guidance.control import ConstantThrottle, FixedNose, RetrogradeNose
+from recovery.guidance.dynamics.schedule import ConstantThrottle, FixedNose, RetrogradeNose
 from recovery.guidance.plan import (
     Plan,
     PlanExecutor,

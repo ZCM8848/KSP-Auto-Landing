@@ -25,7 +25,7 @@ from recovery.guidance import (
     RetrogradeNose,
     VirtualControl,
 )
-from recovery.guidance._numba import _interp_jit
+from recovery.guidance.dynamics._numba import _interp_jit
 from recovery.ksp.sampling import sample_drag_spec
 from recovery.specs import BodySpec
 from recovery.types import FlightState, Quaternion, Situation, Vector3

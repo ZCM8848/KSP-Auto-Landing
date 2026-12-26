@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import IntEnum
 
-from ..types import Vector3
+from ...types import Vector3
 
 
 class TriggerKind(IntEnum):
@@ -29,7 +29,7 @@ class TriggerKind(IntEnum):
     """Fire when the vessel descends through the given altitude (metres)."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Trigger:
     """When a control segment becomes active."""
 
@@ -55,24 +55,24 @@ class Trigger:
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RetrogradeNose:
     """Point opposite the velocity vector (tail-first / braking)."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class UpNose:
     """Point along local up (radial, in the target frame +z)."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FixedNose:
     """Point along a caller-supplied constant direction (normalised if not)."""
 
     direction: Vector3
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TowardTargetNose:
     """Point from the vessel toward the target (the frame origin)."""
 
@@ -86,14 +86,14 @@ NoseRule = RetrogradeNose | UpNose | FixedNose | TowardTargetNose
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ConstantThrottle:
     """Fixed throttle (``throttle`` in 0..1)."""
 
     throttle: float
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BrakeToThrottle:
     """Brake to ``v_terminal`` at ``h_terminal``, full throttle below it.
 
@@ -120,7 +120,7 @@ ThrottleRule = ConstantThrottle | BrakeToThrottle
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ControlSegment:
     """One interval of constant control, active from *trigger*.
 
@@ -151,7 +151,7 @@ class ControlSegment:
                    nose=nose if nose is not None else RetrogradeNose())
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class VirtualControl:
     """The complete commanded profile for a controlled prediction."""
 

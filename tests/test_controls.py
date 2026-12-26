@@ -123,3 +123,59 @@ def test_apply_brakes_forwards() -> None:
     assert vessel.control.brakes is True
     controls.apply(brakes=False)
     assert vessel.control.brakes is False
+
+
+def test_engaged_cache_avoids_redundant_reads_and_invalidates() -> None:
+    class _CountingAutoPilot:
+        def __init__(self) -> None:
+            self._engaged = False
+            self.engaged_reads = 0
+            self.reference_frame = None
+            self.target_direction = None
+            self.up_reference = None
+            self.target_roll = None
+
+        @property
+        def engaged(self) -> bool:
+            self.engaged_reads += 1
+            return self._engaged
+
+        @engaged.setter
+        def engaged(self, value: bool) -> None:
+            self._engaged = value
+
+    vessel = FakeVessel()
+    ap = _CountingAutoPilot()
+    vessel.auto_pilot = ap  # type: ignore[assignment]
+    controls = VesselControls(vessel)
+    frame = object()
+
+    controls.apply(target_direction=(0.0, 1.0, 0.0), reference_frame=frame)
+    assert ap._engaged is True
+    assert ap.engaged_reads == 1
+
+    # Steady-state repointing must not issue redundant engaged read RPCs.
+    for z in (0.1, 0.2, 0.3, 0.4):
+        controls.apply(target_direction=(0.0, 1.0, z), reference_frame=frame)
+    assert ap.engaged_reads == 1
+
+    # External state-altering actions invalidate the cache.
+    controls.set_action_group(1, True)
+    ap._engaged = False
+    controls.apply(target_direction=(0.0, 0.0, 1.0), reference_frame=frame)
+    assert ap._engaged is True
+    assert ap.engaged_reads == 2
+
+    controls.disengage_auto_pilot()
+    controls.apply(target_direction=(1.0, 0.0, 0.0), reference_frame=frame)
+    assert ap._engaged is True
+    # Known False does not need a read RPC before re-engaging.
+    assert ap.engaged_reads == 2
+
+    controls.cut_thrust()
+    controls.apply(target_direction=(0.0, 1.0, 0.0), reference_frame=frame)
+    assert ap._engaged is True
+    assert ap.engaged_reads == 2
+    controls.clear_cache()
+    controls.apply(target_direction=(0.0, 0.0, 1.0), reference_frame=frame)
+    assert ap.engaged_reads == 3

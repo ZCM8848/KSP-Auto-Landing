@@ -7,7 +7,6 @@ high-frequency control loops.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from math import sqrt
 from typing import Any
 
@@ -50,6 +49,7 @@ class VesselControls:
         self._control = vessel.control
         self._auto_pilot = vessel.auto_pilot
         self._last_ref_frame: Any = None
+        self._ap_engaged: bool | None = None
         # Last raw values written through this gateway.  Re-issuing an
         # unchanged kRPC control write costs a full server round-trip (the
         # throttle alone measured ~8 ms per frame in the aero phase), so
@@ -57,11 +57,11 @@ class VesselControls:
         # / action-group changes, which can alter control state externally.
         self._written: dict[str, Any] = {}
 
-    def _cached(self, key: str, value: Any, write: Callable[[], None]) -> None:
-        """Run *write* unless *key* already holds *value*, then remember it."""
+    def _cached_attr(self, key: str, value: Any, target: Any, attr: str) -> None:
+        """Write ``setattr(target, attr, value)`` unless *key* already holds *value*."""
         if self._written.get(key, _MISSING) == value:
             return
-        write()
+        setattr(target, attr, value)
         self._written[key] = value
 
     def clear_cache(self) -> None:
@@ -73,6 +73,7 @@ class VesselControls:
         re-asserting safety-critical switches such as RCS/SAS/legs.
         """
         self._written.clear()
+        self._ap_engaged = None
 
     @property
     def raw(self) -> Any:
@@ -102,7 +103,7 @@ class VesselControls:
     @throttle.setter
     def throttle(self, value: float) -> None:
         v = min(1.0, max(0.0, float(value)))
-        self._cached("throttle", v, lambda: setattr(self._control, "throttle", v))
+        self._cached_attr("throttle", v, self._control, "throttle")
 
     # -- raw stick inputs ---------------------------------------------------
 
@@ -114,7 +115,7 @@ class VesselControls:
     @pitch.setter
     def pitch(self, value: float) -> None:
         v = float(value)
-        self._cached("pitch", v, lambda: setattr(self._control, "pitch", v))
+        self._cached_attr("pitch", v, self._control, "pitch")
 
     @property
     def yaw(self) -> float:
@@ -124,7 +125,7 @@ class VesselControls:
     @yaw.setter
     def yaw(self, value: float) -> None:
         v = float(value)
-        self._cached("yaw", v, lambda: setattr(self._control, "yaw", v))
+        self._cached_attr("yaw", v, self._control, "yaw")
 
     @property
     def roll(self) -> float:
@@ -134,7 +135,7 @@ class VesselControls:
     @roll.setter
     def roll(self, value: float) -> None:
         v = float(value)
-        self._cached("roll", v, lambda: setattr(self._control, "roll", v))
+        self._cached_attr("roll", v, self._control, "roll")
 
     # -- systems ------------------------------------------------------------
 
@@ -149,7 +150,9 @@ class VesselControls:
     @sas.setter
     def sas(self, value: bool) -> None:
         v = bool(value)
-        self._cached("sas", v, lambda: setattr(self._control, "sas", v))
+        self._cached_attr("sas", v, self._control, "sas")
+        if v:
+            self._ap_engaged = None
 
     @property
     def rcs(self) -> bool:
@@ -159,7 +162,7 @@ class VesselControls:
     @rcs.setter
     def rcs(self, value: bool) -> None:
         v = bool(value)
-        self._cached("rcs", v, lambda: setattr(self._control, "rcs", v))
+        self._cached_attr("rcs", v, self._control, "rcs")
 
     @property
     def legs(self) -> bool:
@@ -169,7 +172,7 @@ class VesselControls:
     @legs.setter
     def legs(self, value: bool) -> None:
         v = bool(value)
-        self._cached("legs", v, lambda: setattr(self._control, "legs", v))
+        self._cached_attr("legs", v, self._control, "legs")
 
     @property
     def gear(self) -> bool:
@@ -179,7 +182,7 @@ class VesselControls:
     @gear.setter
     def gear(self, value: bool) -> None:
         v = bool(value)
-        self._cached("gear", v, lambda: setattr(self._control, "gear", v))
+        self._cached_attr("gear", v, self._control, "gear")
 
     @property
     def lights(self) -> bool:
@@ -189,7 +192,7 @@ class VesselControls:
     @lights.setter
     def lights(self, value: bool) -> None:
         v = bool(value)
-        self._cached("lights", v, lambda: setattr(self._control, "lights", v))
+        self._cached_attr("lights", v, self._control, "lights")
 
     @property
     def brakes(self) -> bool:
@@ -199,7 +202,7 @@ class VesselControls:
     @brakes.setter
     def brakes(self, value: bool) -> None:
         v = bool(value)
-        self._cached("brakes", v, lambda: setattr(self._control, "brakes", v))
+        self._cached_attr("brakes", v, self._control, "brakes")
 
     @property
     def abort(self) -> bool:
@@ -209,7 +212,7 @@ class VesselControls:
     @abort.setter
     def abort(self, value: bool) -> None:
         v = bool(value)
-        self._cached("abort", v, lambda: setattr(self._control, "abort", v))
+        self._cached_attr("abort", v, self._control, "abort")
 
     # -- auto-pilot ---------------------------------------------------------
 
@@ -221,10 +224,12 @@ class VesselControls:
     def engage_auto_pilot(self) -> None:
         """Engage the kRPC AutoPilot. Sets ``auto_pilot.engaged = True``."""
         self._auto_pilot.engaged = True
+        self._ap_engaged = True
 
     def disengage_auto_pilot(self) -> None:
         """Disengage the kRPC AutoPilot. Sets ``auto_pilot.engaged = False``."""
         self._auto_pilot.engaged = False
+        self._ap_engaged = False
 
     # -- combined command ---------------------------------------------------
 
@@ -331,31 +336,26 @@ class VesselControls:
             raise ValueError("target_direction must be non-zero")
         unit_dir = tuple(component / norm for component in direction)
         with PROFILER.section("ctl.dir"):
-            self._cached(
-                "target_direction",
-                unit_dir,
-                lambda: setattr(self._auto_pilot, "target_direction", unit_dir),
-            )
+            self._cached_attr("target_direction", unit_dir, self._auto_pilot, "target_direction")
         if up is not None:
             up_vec = tuple(up)
             with PROFILER.section("ctl.up"):
-                self._cached(
-                    "up_reference",
-                    up_vec,
-                    lambda: setattr(self._auto_pilot, "up_reference", up_vec),
-                )
+                self._cached_attr("up_reference", up_vec, self._auto_pilot, "up_reference")
         if roll_angle is not None:
+            roll_val = float(roll_angle)
             with PROFILER.section("ctl.roll"):
-                self._cached(
-                    "target_roll",
-                    float(roll_angle),
-                    lambda: setattr(self._auto_pilot, "target_roll", roll_angle),
-                )
-        with PROFILER.section("ctl.engaged"):
-            engaged = self.auto_pilot_engaged
-        if not engaged:
-            with PROFILER.section("ctl.engage"):
-                self.engage_auto_pilot()
+                self._cached_attr("target_roll", roll_val, self._auto_pilot, "target_roll")
+        if self._ap_engaged is not True:
+            if self._ap_engaged is None:
+                with PROFILER.section("ctl.engaged"):
+                    engaged = self.auto_pilot_engaged
+            else:
+                engaged = False
+            if engaged:
+                self._ap_engaged = True
+            else:
+                with PROFILER.section("ctl.engage"):
+                    self.engage_auto_pilot()
 
     @property
     def target_smoothing_time(self) -> float:
@@ -389,7 +389,7 @@ class VesselControls:
         ``ConnectionManager.add_booster`` for simultaneous recovery.
         """
         result = list(self._control.activate_next_stage())
-        self._written.clear()
+        self.clear_cache()
         return result
 
     def set_action_group(self, group: int, state: bool) -> None:
@@ -397,7 +397,7 @@ class VesselControls:
         Extended Action Groups mod).
         """
         self._control.set_action_group(group, state)
-        self._written.clear()
+        self.clear_cache()
 
     def get_action_group(self, group: int) -> bool:
         """Return whether action group *group* is currently enabled."""
@@ -406,7 +406,7 @@ class VesselControls:
     def toggle_action_group(self, group: int) -> None:
         """Toggle the state of action group *group*."""
         self._control.toggle_action_group(group)
-        self._written.clear()
+        self.clear_cache()
 
     # -- emergency ----------------------------------------------------------
 

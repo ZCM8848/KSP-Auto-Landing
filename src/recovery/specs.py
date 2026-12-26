@@ -13,9 +13,9 @@ from dataclasses import dataclass
 import numpy as np
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BodySpec:
-    """Planetary constants for a :class:`~recovery.guidance.ControlledPredictor`.
+    """Planetary constants for a :class:`~recovery.guidance.dynamics.ControlledPredictor`.
 
     All spatial vectors are expressed in a single target reference frame.
     """
@@ -36,9 +36,9 @@ class BodySpec:
     """Gravitational acceleration at the body's surface (m/s²)."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DragSpec:
-    """Atmosphere drag parameters for a :class:`~recovery.guidance.LiftDragModel`.
+    """Atmosphere drag parameters for a :class:`~recovery.guidance.dynamics.LiftDragModel`.
 
     All spatial vectors are expressed in the same target reference frame used
     by the matching :class:`BodySpec`.  The ``ballistic_coefficient`` (β =

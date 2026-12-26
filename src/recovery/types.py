@@ -76,7 +76,7 @@ class Situation(StrEnum):
             return cls.UNKNOWN
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FlightState:
     """Coherent, immutable telemetry snapshot of one vessel.
 

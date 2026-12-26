@@ -8,34 +8,25 @@ Extensible multi-booster kRPC rocket recovery framework for Kerbal Space Program
 flowchart TB
     subgraph SCRIPTS["scripts/ — Live Entrypoints & Diagnostics"]
         S_VTVL["vtvl_grasshopper.py"]
-        S_ZEM["zem_boosterback.py / zem_aero_to_landing.py"]
-        S_AERO["aero.py / aero_to_landing.py"]
         S_DIAG["test_action_groups.py"]
+    end
+
+    subgraph MISSIONS["src/recovery/missions/ — Thin State Machines (Zero kRPC)"]
+        M_HOP["grasshopper.py — GrasshopperMission"]
+        M_SIZE["hop_sizing.py — Ascent / MECO Sizing"]
+    end
+
+    subgraph GUIDANCE["src/recovery/guidance/ — Pure Functional GNC Library"]
+        G_CORE["constraints.py + plan.py — Shared Contracts"]
+        G_MODES["modes/ — base / landing (VerticalLandingMode)"]
+        G_CTL["control/ — tracking / terminal / estimation / propulsion / ignition / tuning"]
+        G_PLAN["planning/ — OpenSCvx pdg / service / replan / tofnet (+ assets/)"]
+        G_DYN["dynamics/ — _numba / aerodynamics / ballistics / schedule / predictor"]
     end
 
     subgraph DATA["src/recovery/ — Data & Utilities"]
         D_TARGETS["data/targets.py — STOCK / JNSQ LandingSite"]
         D_CLOCK["clock.py — FramePacer / perf.py"]
-    end
-
-    subgraph GUIDANCE["src/recovery/guidance/ — KSP-Free Guidance & Prediction"]
-        subgraph G_PRED["Prediction & Estimation"]
-            GP_CTRL["controlled.py + control.py + _numba.py"]
-            GP_AERO["aerodynamics.py — LiftDrag / LiftTable"]
-            GP_TOF["tofnet.py + assets/tofnet.onnx"]
-        end
-
-        subgraph G_OPT["Optimal Guidance & Mission Control"]
-            GO_PDG["pdg.py — OpenSCvx 3-DOF PDG"]
-            GO_SCVX["scvx.py — Async 3-DOF/6-DOF ScvxSolveService"]
-            GO_HOP["grasshopper.py + vtvl_controllers.py + mission_params.py"]
-        end
-
-        subgraph G_EXEC["Plan Execution, Constraints & Terminal"]
-            GE_PLAN["plan.py + tracking.py"]
-            GE_CONST["constraints.py — FlightEnvelope / CommandGuard"]
-            GE_TERM["terminal.py + correction.py"]
-        end
     end
 
     subgraph BOUNDARY["Pure-Data Boundary"]
@@ -45,17 +36,31 @@ flowchart TB
 
     subgraph KSP_LAYER["src/recovery/ksp/ — Only Layer Importing krpc"]
         K_MGR["manager.py + connection.py"]
-        K_TEL["vessel.py + telemetry.py"]
+        K_TEL["vessel.py + telemetry.py + inspection.py"]
         K_CTL["control.py + reference_frames.py"]
-        K_DBG["sampling.py + debug.py"]
+        K_DBG["sampling.py + debug.py (AsyncDebugDrawer)"]
     end
 
     KSP_EXT["KSP + kRPC Server"]
 
+    SCRIPTS --> MISSIONS
     SCRIPTS --> D_TARGETS
     SCRIPTS --> D_CLOCK
-    GUIDANCE -->|"Plan / GuidanceCommand"| SCRIPTS
-    SCRIPTS -->|"VesselControls / DebugProxy"| KSP_LAYER
+    SCRIPTS -->|"VesselControls / AsyncDebugDrawer"| KSP_LAYER
+    MISSIONS --> G_MODES
+    MISSIONS --> G_CTL
+    MISSIONS --> G_PLAN
+    MISSIONS --> G_DYN
+    MISSIONS --> G_CORE
+    G_MODES --> G_CTL
+    G_MODES --> G_PLAN
+    G_MODES --> G_DYN
+    G_MODES --> G_CORE
+    G_CTL --> G_PLAN
+    G_CTL --> G_DYN
+    G_CTL --> G_CORE
+    G_PLAN --> G_CORE
+    G_CORE --> G_DYN
     BOUNDARY --> GUIDANCE
     KSP_LAYER -->|"FlightState / BodySpec / DragSpec"| BOUNDARY
     KSP_EXT <-->|"kRPC streams & commands"| KSP_LAYER
@@ -70,7 +75,7 @@ pip install -e .
 Optional extras:
 
 ```bash
-pip install -e ".[scvx]"    # OpenSCvx PDG / SCvx planner backend (openscvx)
+pip install -e ".[scvx]"    # OpenSCvx PDG planner backend (openscvx)
 pip install -e ".[tofnet]"  # ONNX Runtime backend for TOF-Net
 pip install -e ".[dev]"     # pytest, ruff, mypy
 ```

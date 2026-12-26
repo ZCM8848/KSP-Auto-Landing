@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from recovery.guidance.tofnet import (
+from recovery.guidance.planning.tofnet import (
     FEATURES,
     TofFeatureParams,
     TofPredictor,
@@ -123,3 +123,12 @@ def test_predictor_load_and_predict(
     assert p == pytest.approx(0.9)
     assert tf == pytest.approx(42.0)
     sess.run.assert_called_once()
+
+
+def test_default_assets_packaged_under_planning() -> None:
+    """Packaged TOF-Net assets resolve from recovery.guidance.planning."""
+    from importlib import resources
+
+    assets = resources.files("recovery.guidance.planning") / "assets"
+    for name in ("tofnet.onnx", "tofnet.onnx.data", "tofnet.onnx.json"):
+        assert (assets / name).is_file(), f"missing packaged asset: {name}"

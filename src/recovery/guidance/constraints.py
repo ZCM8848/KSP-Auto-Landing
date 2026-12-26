@@ -2,7 +2,7 @@
 
 This module is pure (NumPy + stdlib only, zero kRPC imports).  It defines the
 single source of truth for real-world VTVL constraints shared across trajectory
-planners (:mod:`recovery.guidance.pdg`, :mod:`recovery.guidance.scvx`),
+planners (:mod:`recovery.guidance.planning.pdg`),
 trackers, terminal touchdown laws, and the per-tick command guard:
 
 * :class:`PropulsionConstraints` — throttle floor/ceiling, turbopump slew rate,
@@ -34,7 +34,7 @@ _EPS = 1e-9
 _G0 = 9.80665
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PropulsionConstraints:
     """Engine throttle and restart constraints modeled on real VTVL boosters.
 
@@ -84,7 +84,7 @@ class PropulsionConstraints:
         return (self.min_throttle + effective, self.max_throttle - effective)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FlightEnvelope:
     """Attitude, corridor, and kinematic limits for VTVL flight.
 
@@ -162,7 +162,7 @@ def _axis_torque(pair: TorquePair, index: int) -> float:
     return max(abs(float(neg)), abs(float(pos)))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class VehicleCapabilities:
     """Physics-derived acceleration, attitude, and lag scales for any rocket.
 
@@ -387,7 +387,7 @@ class VehicleCapabilities:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GuardedCommand:
     """One constraint-enforced command emitted by :class:`CommandGuard`."""
 
@@ -436,9 +436,6 @@ def clamp_to_cone(direction: np.ndarray, max_tilt_deg: float) -> tuple[np.ndarra
         dtype=float,
     )
     return _unit_or_up(clamped), True
-
-
-_clamp_to_cone = clamp_to_cone
 
 
 def _slerp_limited(
@@ -530,7 +527,7 @@ def allocate_accel(
         alloc_mag = mag_des
 
     unit_nose = vec_cone / mag_des
-    unit_nose, cone_clamped = _clamp_to_cone(unit_nose, max_tilt_deg)
+    unit_nose, cone_clamped = clamp_to_cone(unit_nose, max_tilt_deg)
     tilt_clamped = tilt_clamped or cone_clamped
 
     throttle_raw = alloc_mag * float(mass) / float(available_thrust)
@@ -597,7 +594,7 @@ class CommandGuard:
         engine_lit: bool = False,
     ) -> None:
         """Reset filter memory (call on launch or controller handoff)."""
-        clamped_nose, _ = _clamp_to_cone(
+        clamped_nose, _ = clamp_to_cone(
             _unit_or_up(initial_nose), self._env.max_tilt_deg
         )
         self._prev_nose = clamped_nose
@@ -633,10 +630,10 @@ class CommandGuard:
                 self._env.max_angular_rate_deg_s,
             )
 
-        target_nose, tilt_clamped = _clamp_to_cone(_unit_or_up(nose), limit_deg)
+        target_nose, tilt_clamped = clamp_to_cone(_unit_or_up(nose), limit_deg)
         max_angle = math.radians(rate_deg_s) * step_dt
         slewed_nose, slew_limited = _slerp_limited(self._prev_nose, target_nose, max_angle)
-        final_nose, post_clamped = _clamp_to_cone(slewed_nose, limit_deg)
+        final_nose, post_clamped = clamp_to_cone(slewed_nose, limit_deg)
         tilt_clamped = tilt_clamped or post_clamped
         self._prev_nose = final_nose
 

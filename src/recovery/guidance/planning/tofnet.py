@@ -27,7 +27,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..types import FlightState
+from ...types import FlightState
 
 G0 = 9.80665
 """Standard gravity (m/s²), used to convert specific impulse to the
@@ -57,7 +57,7 @@ _DEFAULT_ONNX = "tofnet.onnx"
 _DEFAULT_META = "tofnet.onnx.json"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TofFeatureParams:
     """The mission-parameter columns of the 14-dim TOF-Net feature vector.
 
@@ -153,11 +153,11 @@ class TofPredictor:
         """
         if onnx_path is None:
             onnx_path = str(
-                resources.files("recovery.guidance") / "assets" / _DEFAULT_ONNX
+                resources.files("recovery.guidance.planning") / "assets" / _DEFAULT_ONNX
             )
         if meta_path is None:
             meta_path = str(
-                resources.files("recovery.guidance") / "assets" / _DEFAULT_META
+                resources.files("recovery.guidance.planning") / "assets" / _DEFAULT_META
             )
 
         import onnxruntime as ort  # lazy: optional dependency

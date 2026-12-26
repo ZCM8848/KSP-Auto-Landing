@@ -1,7 +1,7 @@
 """Immutable trajectory plans and their execution as vessel commands.
 
 A :class:`Plan` is the pure-data hand-off between a trajectory optimiser
-(:mod:`recovery.guidance.scvx`) and the control loop.  It stores the node
+(:mod:`recovery.guidance.planning.pdg`) and the control loop.  It stores the node
 states/controls in the target frame plus the game time the plan starts at, so
 it can be executed without any solver or kRPC object.
 
@@ -24,7 +24,7 @@ from typing import Literal
 import numpy as np
 
 from ..types import Vector3
-from .control import (
+from .dynamics.schedule import (
     ConstantThrottle,
     ControlSegment,
     FixedNose,
@@ -41,7 +41,7 @@ Vec3 = tuple[float, float, float]
 THRUST_EPS = 1e-9
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(frozen=True, eq=False, slots=True)
 class Plan:
     """A time-stamped, immutable trajectory plan in the target frame.
 
@@ -86,7 +86,9 @@ class Plan:
     """Free-ignition time relative to the plan start (s), when optimized."""
 
     def __post_init__(self) -> None:
-        n = int(np.asarray(self.times).shape[0])
+        times = np.ascontiguousarray(self.times, dtype=np.float64)
+        object.__setattr__(self, "times", times)
+        n = int(times.shape[0])
         if n < 2:
             raise ValueError(f"a plan needs at least 2 nodes, got {n}")
         expected: dict[str, tuple[int, ...]] = {
@@ -96,9 +98,10 @@ class Plan:
             "masses": (n,),
         }
         for name, shape in expected.items():
-            arr = np.asarray(getattr(self, name))
+            arr = np.ascontiguousarray(getattr(self, name), dtype=np.float64)
             if arr.shape != shape:
                 raise ValueError(f"{name} must have shape {shape}, got {arr.shape}")
+            object.__setattr__(self, name, arr)
         optional: dict[str, tuple[int, ...]] = {
             "attitudes": (n, 4),
             "angular_velocities": (n, 3),
@@ -106,37 +109,69 @@ class Plan:
         }
         for name, shape in optional.items():
             value = getattr(self, name)
-            if value is not None and np.asarray(value).shape != shape:
-                raise ValueError(f"{name} must have shape {shape}, got {np.asarray(value).shape}")
-        if not np.all(np.diff(np.asarray(self.times)) >= 0.0):
+            if value is not None:
+                arr = np.ascontiguousarray(value, dtype=np.float64)
+                if arr.shape != shape:
+                    raise ValueError(f"{name} must have shape {shape}, got {arr.shape}")
+                object.__setattr__(self, name, arr)
+        if not np.all(np.diff(times) >= 0.0):
             raise ValueError("plan times must be non-decreasing")
 
     @property
     def n(self) -> int:
         """Number of nodes in the plan."""
-        return int(np.asarray(self.times).shape[0])
+        return int(self.times.shape[0])
 
     @property
     def duration(self) -> float:
         """Planned duration from the first to the last node (s)."""
-        return float(np.asarray(self.times)[-1])
+        return float(self.times[-1])
 
     def final_position(self) -> np.ndarray:
         """Terminal node position (m) as a fresh array."""
-        return np.array(self.positions[-1], dtype=float)
+        return np.array(self.positions[-1], dtype=np.float64)
 
     def final_velocity(self) -> np.ndarray:
         """Terminal node velocity (m/s) as a fresh array."""
-        return np.array(self.velocities[-1], dtype=float)
+        return np.array(self.velocities[-1], dtype=np.float64)
 
-    def _sample_linear(self, values: np.ndarray, t: float) -> np.ndarray:
-        times = np.asarray(self.times, dtype=float)
-        table = np.asarray(values, dtype=float)
+    def _bracket(self, t: float) -> tuple[int, float]:
+        """Return ``(k, s)`` for linear blending between nodes ``k`` and ``k + 1``."""
+        times = self.times
+        if t <= times[0]:
+            return 0, 0.0
+        n_last = times.shape[0] - 1
+        if t >= times[n_last]:
+            return n_last - 1, 1.0
+        k = int(np.searchsorted(times, t, side="right")) - 1
+        if k < 0:
+            k = 0
+        elif k >= n_last:
+            k = n_last - 1
+        dt = float(times[k + 1] - times[k])
+        if dt <= 1e-12:
+            return k, 0.0
+        return k, (t - float(times[k])) / dt
+
+    def _sample_linear(self, table: np.ndarray, t: float) -> np.ndarray:
+        k, s = self._bracket(t)
         if table.ndim == 1:
-            return np.array([np.interp(t, times, table)], dtype=float)
-        return np.array(
-            [np.interp(t, times, table[:, i]) for i in range(table.shape[1])],
-            dtype=float,
+            return np.array([(1.0 - s) * table[k] + s * table[k + 1]], dtype=np.float64)
+        return np.asarray((1.0 - s) * table[k] + s * table[k + 1], dtype=np.float64)
+
+    def _sample_linear_batch(self, table: np.ndarray, query_times: np.ndarray) -> np.ndarray:
+        times = self.times
+        tq = np.clip(np.asarray(query_times, dtype=np.float64), times[0], times[-1])
+        n_last = times.shape[0] - 1
+        idx = np.clip(np.searchsorted(times, tq, side="right") - 1, 0, n_last - 1)
+        t0 = times[idx]
+        dt = times[idx + 1] - t0
+        s = np.where(dt > 1e-12, (tq - t0) / np.where(dt > 1e-12, dt, 1.0), 0.0)
+        if table.ndim == 1:
+            return np.asarray((1.0 - s) * table[idx] + s * table[idx + 1], dtype=np.float64)
+        s_col = s[:, None]
+        return np.asarray(
+            (1.0 - s_col) * table[idx] + s_col * table[idx + 1], dtype=np.float64
         )
 
     def thrust_at(self, t: float) -> np.ndarray:
@@ -146,6 +181,10 @@ class Plan:
         """
         return self._sample_linear(self.thrusts, float(t))
 
+    def sample_thrusts(self, query_times: np.ndarray) -> np.ndarray:
+        """Vectorized linear FOH interpolation of node thrusts at *query_times*."""
+        return self._sample_linear_batch(self.thrusts, query_times)
+
     def state_at(self, t: float) -> tuple[np.ndarray, np.ndarray, float]:
         """Interpolated ``(position, velocity, mass)`` at time *t*.
 
@@ -153,20 +192,19 @@ class Plan:
         positions and velocities so coarse FOH nodes have zero parabolic chord
         sag) and linear interpolation for velocities and masses.
         """
-        times = np.asarray(self.times, dtype=float)
-        pos_tbl = np.asarray(self.positions, dtype=float)
-        vel_tbl = np.asarray(self.velocities, dtype=float)
-        mass_tbl = np.asarray(self.masses, dtype=float)
+        times = self.times
+        pos_tbl = self.positions
+        vel_tbl = self.velocities
+        mass_tbl = self.masses
         tq = float(t)
         if tq <= times[0]:
             return pos_tbl[0].copy(), vel_tbl[0].copy(), float(mass_tbl[0])
         if tq >= times[-1]:
             return pos_tbl[-1].copy(), vel_tbl[-1].copy(), float(mass_tbl[-1])
-        k = min(max(int(np.searchsorted(times, tq, side="right")) - 1, 0), len(times) - 2)
+        k, s = self._bracket(tq)
         dt = float(times[k + 1] - times[k])
         if dt <= 1e-12:
             return pos_tbl[k].copy(), vel_tbl[k].copy(), float(mass_tbl[k])
-        s = (tq - float(times[k])) / dt
         s2 = s * s
         s3 = s2 * s
         h00 = 2.0 * s3 - 3.0 * s2 + 1.0
@@ -182,6 +220,43 @@ class Plan:
         vel = (1.0 - s) * vel_tbl[k] + s * vel_tbl[k + 1]
         mass = float((1.0 - s) * mass_tbl[k] + s * mass_tbl[k + 1])
         return pos, vel, mass
+
+    def sample_states(
+        self, query_times: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Vectorized Hermite position + linear velocity/mass sampling."""
+        times = self.times
+        pos_tbl = self.positions
+        vel_tbl = self.velocities
+        mass_tbl = self.masses
+        tq = np.clip(np.asarray(query_times, dtype=np.float64), times[0], times[-1])
+        n_last = times.shape[0] - 1
+        idx = np.clip(np.searchsorted(times, tq, side="right") - 1, 0, n_last - 1)
+        t0 = times[idx]
+        dt = times[idx + 1] - t0
+        safe_dt = np.where(dt > 1e-12, dt, 1.0)
+        s = np.where(dt > 1e-12, (tq - t0) / safe_dt, 0.0)
+        s2 = s * s
+        s3 = s2 * s
+        h00 = (2.0 * s3 - 3.0 * s2 + 1.0)[:, None]
+        h10 = (s3 - 2.0 * s2 + s)[:, None]
+        h01 = (-2.0 * s3 + 3.0 * s2)[:, None]
+        h11 = (s3 - s2)[:, None]
+        dt_col = dt[:, None]
+        pos = (
+            h00 * pos_tbl[idx]
+            + h10 * (dt_col * vel_tbl[idx])
+            + h01 * pos_tbl[idx + 1]
+            + h11 * (dt_col * vel_tbl[idx + 1])
+        )
+        s_col = s[:, None]
+        vel = (1.0 - s_col) * vel_tbl[idx] + s_col * vel_tbl[idx + 1]
+        mass = (1.0 - s) * mass_tbl[idx] + s * mass_tbl[idx + 1]
+        return (
+            np.asarray(pos, dtype=np.float64),
+            np.asarray(vel, dtype=np.float64),
+            np.asarray(mass, dtype=np.float64),
+        )
 
     def attitude_at(self, t: float) -> np.ndarray | None:
         """Interpolated unit quaternion ``(x, y, z, w)`` at *t*, or ``None``."""
@@ -221,22 +296,21 @@ class Plan:
         control from the current measurement, not the already-executed head.
         """
         elapsed = float(elapsed)
-        times = np.asarray(self.times, dtype=float)
+        times = self.times
         if elapsed <= 0.0:
             return self
         if elapsed >= times[-1]:
             return None
-        positions = np.asarray(self.positions, dtype=float)
-        velocities = np.asarray(self.velocities, dtype=float)
-        masses = np.asarray(self.masses, dtype=float)
-        thrusts = np.asarray(self.thrusts, dtype=float)
+        positions = self.positions
+        velocities = self.velocities
+        masses = self.masses
+        thrusts = self.thrusts
         keep = times > elapsed
 
         def _shifted_optional(values: np.ndarray | None) -> np.ndarray | None:
             if values is None:
                 return None
-            table = np.asarray(values, dtype=float)
-            return np.vstack((self._sample_linear(table, elapsed), table[keep]))
+            return np.vstack((self._sample_linear(values, elapsed), values[keep]))
 
         attitudes = _shifted_optional(self.attitudes)
         if attitudes is not None:
@@ -248,7 +322,7 @@ class Plan:
             positions=np.vstack((self._sample_linear(positions, elapsed), positions[keep])),
             velocities=np.vstack((self._sample_linear(velocities, elapsed), velocities[keep])),
             masses=np.concatenate(
-                ([float(np.interp(elapsed, times, masses))], masses[keep])
+                (self._sample_linear(masses, elapsed), masses[keep])
             ),
             thrusts=np.vstack((self._sample_linear(thrusts, elapsed), thrusts[keep])),
             iterations=self.iterations,
@@ -265,7 +339,7 @@ class Plan:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TerminalTarget:
     """Desired terminal pose in the target frame.
 
@@ -278,7 +352,7 @@ class TerminalTarget:
     velocity: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GuidanceCommand:
     """One control command produced by a :class:`PlanExecutor`."""
 
