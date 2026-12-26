@@ -12,6 +12,7 @@ from .targets import (
     LZ3_JNSQ,
     LZ3_STOCK,
     VAB_A_JNSQ,
+    VAB_B_JNSQ,
     LandingSite,
 )
 
@@ -25,6 +26,7 @@ __all__ = [
     "LANDSPACE_LZ",
     "LAUNCHPAD_JNSQ",
     "VAB_A_JNSQ",
+    "VAB_B_JNSQ",
     "LZ1_JNSQ",
     "LZ2_JNSQ",
     "LZ3_JNSQ",

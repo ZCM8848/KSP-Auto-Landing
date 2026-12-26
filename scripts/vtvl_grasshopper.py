@@ -36,6 +36,7 @@ from recovery.data.targets import (
     LZ3_JNSQ,
     LZ3_STOCK,
     VAB_A_JNSQ,
+    VAB_B_JNSQ,
 )
 from recovery.guidance import (
     FlightEnvelope,
@@ -127,6 +128,8 @@ def _resolve_target_site(
             "lz2": LZ2_JNSQ,
             "lz3": LZ3_JNSQ,
             "vab": VAB_A_JNSQ,
+            "vab_a": VAB_A_JNSQ,
+            "vab_b": VAB_B_JNSQ,
         }
         if is_jnsq
         else {
@@ -135,6 +138,8 @@ def _resolve_target_site(
             "lz2": LZ2_STOCK,
             "lz3": LZ3_STOCK,
             "vab": LAUNCHPAD_STOCK,
+            "vab_a": LAUNCHPAD_STOCK,
+            "vab_b": LAUNCHPAD_STOCK,
         }
     )
     site = site_map[args.target]
@@ -343,7 +348,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--altitude", type=float, default=350.0, help="Hop apex AGL (m)")
     parser.add_argument(
         "--target",
-        choices=("pad", "launchpad", "lz1", "lz2", "lz3", "vab"),
+        choices=("pad", "launchpad", "lz1", "lz2", "lz3", "vab", "vab_a", "vab_b"),
         default="pad",
         help="Landing target preset (default: pad = launch location)",
     )

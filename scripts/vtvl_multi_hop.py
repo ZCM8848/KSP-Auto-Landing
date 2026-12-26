@@ -45,6 +45,7 @@ from recovery.data.targets import (
     LZ3_JNSQ,
     LZ3_STOCK,
     VAB_A_JNSQ,
+    VAB_B_JNSQ,
 )
 from recovery.guidance import (
     FlightEnvelope,
@@ -61,7 +62,7 @@ from recovery.missions import (
     MissionCommand,
 )
 
-_TARGET_CHOICES = ("pad", "launchpad", "lz1", "lz2", "lz3", "vab")
+_TARGET_CHOICES = ("pad", "launchpad", "lz1", "lz2", "lz3", "vab", "vab_a", "vab_b")
 _MIN_PHYSICS_RANGE_M = 25_000.0
 _DEBUG_PALETTE: tuple[tuple[tuple[float, float, float], tuple[float, float, float]], ...] = (
     ((0.0, 1.0, 0.3), (0.2, 0.8, 1.0)),  # green plan / cyan trail
@@ -91,6 +92,20 @@ def _wait_for_snapshot(booster: VesselHandle, *, timeout: float = 10.0) -> Fligh
     raise RuntimeError(f"no telemetry snapshot received within {timeout:.1f} s")
 
 
+def _wait_for_unpacked(booster: VesselHandle, *, timeout: float = 5.0) -> FlightState:
+    """Wait until *booster* is loaded and unpacked after expanding ``physics_range``."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        err = booster.telemetry_error
+        if err is not None:
+            raise RuntimeError(f"telemetry failed while waiting for unpack: {err}")
+        snap = booster.snapshot()
+        if snap is not None and snap.loaded and not snap.packed:
+            return snap
+        time.sleep(0.05)
+    raise RuntimeError(f"booster {booster.name!r} stayed packed after {timeout:.1f} s")
+
+
 def _horizontal_up_ref(state: FlightState) -> tuple[float, float, float]:
     """Project the vessel dorsal axis onto the target horizontal plane."""
     dorsal = np.array([-state.bottom_axis.x, -state.bottom_axis.y, 0.0], dtype=float)
@@ -118,6 +133,8 @@ def _resolve_target_preset(
             "lz2": LZ2_JNSQ,
             "lz3": LZ3_JNSQ,
             "vab": VAB_A_JNSQ,
+            "vab_a": VAB_A_JNSQ,
+            "vab_b": VAB_B_JNSQ,
         }
         if is_jnsq
         else {
@@ -126,6 +143,8 @@ def _resolve_target_preset(
             "lz2": LZ2_STOCK,
             "lz3": LZ3_STOCK,
             "vab": LAUNCHPAD_STOCK,
+            "vab_a": LAUNCHPAD_STOCK,
+            "vab_b": LAUNCHPAD_STOCK,
         }
     )
     site = site_map[target_name]
@@ -513,6 +532,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"Set physics_range={bubble_radius:.0f} m on {len(raw_entries)} boosters",
                 flush=True,
             )
+            for booster_id, _, _, handle, _, _, _ in raw_entries:
+                init_snaps[booster_id] = _wait_for_unpacked(handle)
 
             if not args.no_debug:
                 km.enable_debug()
