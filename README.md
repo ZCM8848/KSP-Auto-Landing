@@ -4,22 +4,62 @@ Extensible multi-booster kRPC rocket recovery framework for Kerbal Space Program
 
 ## Architecture
 
-- `src/recovery/ksp/` — kRPC gateway layer and the only module importing `krpc`: `ConnectionManager`, `VesselHandle`, `VesselControls`, telemetry streaming, reference frames, environment/aero sampling (`sampling.py`), and debug drawing.
-- `src/recovery/guidance/` — KSP-free guidance and trajectory prediction library:
-  - `ControlledPredictor` (Numba RK4 integrator) and `LiftDragModel` / `LiftTableModel` aerodynamic models
-  - `TofPredictor` ONNX time-of-flight inference (`tofnet.py`)
-  - Immutable `Plan` and `PlanExecutor`, cubic `PolynomialTerminalGuidance`, and predictor-in-the-loop `TerminalCorrector`
-  - Unified TWR-normalized OpenSCvx 3-DOF PDG (`pdg.py`: `PdgSolver`, `PdgPlanner`, `PdgPlannerProtocol`)
-  - Asynchronous 3-DOF and 6-DOF OpenSCvx descent planner (`scvx.py`: `ScvxSolveService`, `ScvxPlanner`)
-  - Adaptive VTVL Grasshopper hop stack (`grasshopper.py`, `vtvl_controllers.py`, `mission_params.py`)
-- `src/recovery/data/targets.py` — frozen `LandingSite` coordinates for STOCK and JNSQ.
-- `scripts/` — live KSP demo and diagnostic entrypoints:
-  - `vtvl_grasshopper.py`
-  - `zem_boosterback.py`
-  - `zem_aero_to_landing.py`
-  - `aero_to_landing.py`
-  - `aero.py`
-  - `test_action_groups.py`
+```mermaid
+flowchart TB
+    subgraph SCRIPTS["scripts/ — Live Entrypoints & Diagnostics"]
+        S_VTVL["vtvl_grasshopper.py"]
+        S_ZEM["zem_boosterback.py / zem_aero_to_landing.py"]
+        S_AERO["aero.py / aero_to_landing.py"]
+        S_DIAG["test_action_groups.py"]
+    end
+
+    subgraph DATA["src/recovery/ — Data & Utilities"]
+        D_TARGETS["data/targets.py — STOCK / JNSQ LandingSite"]
+        D_CLOCK["clock.py — FramePacer / perf.py"]
+    end
+
+    subgraph GUIDANCE["src/recovery/guidance/ — KSP-Free Guidance & Prediction"]
+        subgraph G_PRED["Prediction & Estimation"]
+            GP_CTRL["controlled.py + control.py + _numba.py"]
+            GP_AERO["aerodynamics.py — LiftDrag / LiftTable"]
+            GP_TOF["tofnet.py + assets/tofnet.onnx"]
+        end
+
+        subgraph G_OPT["Optimal Guidance & Mission Control"]
+            GO_PDG["pdg.py — OpenSCvx 3-DOF PDG"]
+            GO_SCVX["scvx.py — Async 3-DOF/6-DOF ScvxSolveService"]
+            GO_HOP["grasshopper.py + vtvl_controllers.py + mission_params.py"]
+        end
+
+        subgraph G_EXEC["Plan Execution, Constraints & Terminal"]
+            GE_PLAN["plan.py + tracking.py"]
+            GE_CONST["constraints.py — FlightEnvelope / CommandGuard"]
+            GE_TERM["terminal.py + correction.py"]
+        end
+    end
+
+    subgraph BOUNDARY["Pure-Data Boundary"]
+        B_TYPES["types.py — FlightState / Vector3 / Quaternion"]
+        B_SPECS["specs.py — BodySpec / DragSpec"]
+    end
+
+    subgraph KSP_LAYER["src/recovery/ksp/ — Only Layer Importing krpc"]
+        K_MGR["manager.py + connection.py"]
+        K_TEL["vessel.py + telemetry.py"]
+        K_CTL["control.py + reference_frames.py"]
+        K_DBG["sampling.py + debug.py"]
+    end
+
+    KSP_EXT["KSP + kRPC Server"]
+
+    SCRIPTS --> D_TARGETS
+    SCRIPTS --> D_CLOCK
+    GUIDANCE -->|"Plan / GuidanceCommand"| SCRIPTS
+    SCRIPTS -->|"VesselControls / DebugProxy"| KSP_LAYER
+    BOUNDARY --> GUIDANCE
+    KSP_LAYER -->|"FlightState / BodySpec / DragSpec"| BOUNDARY
+    KSP_EXT <-->|"kRPC streams & commands"| KSP_LAYER
+```
 
 ## Installation
 
@@ -55,12 +95,6 @@ mypy                      # strict type checking (src/ and tests/)
 ## Links
 
 - [GFOLD-solver](https://github.com/ZCM8848/GFOLD-solver)
-
-## Demo
-
-- [Fixed-point landing terminal guidance of rockets based on GFOLD algorithm](https://www.bilibili.com/video/BV1M6gNe7ECU)
-- [Demonstration of the whole process of the return-fixed-point landing algorithm of the New Glenn-like rocket](https://www.bilibili.com/video/BV1oXYDeLE3L/)
-- [Use K.A.L. and chopsticks to catch a rocket](https://www.bilibili.com/video/BV1FKfSYFEAo/)
 
 ## License
 
