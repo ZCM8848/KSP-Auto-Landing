@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import inspect
 import logging
 import threading
-from collections.abc import Callable
 from typing import Any
 
 import krpc
@@ -26,29 +24,6 @@ from .telemetry import Telemetry
 logger = logging.getLogger(__name__)
 
 
-def connect_krpc(
-    connect_fn: Callable[..., Any],
-    *,
-    name: str,
-    address: str,
-    rpc_port: int,
-    stream_port: int,
-) -> Any:
-    """Call *connect_fn* using either the kRPC >= 0.8 or legacy signature.
-
-    kRPC 0.8 consolidated RPC and streaming onto a single ``port`` parameter
-    and removed ``rpc_port`` / ``stream_port``.  Test fakes (e.g.
-    ``lambda **kw: client``) and kRPC <= 0.7 continue to receive
-    ``rpc_port`` and ``stream_port``.
-    """
-    params = inspect.signature(connect_fn).parameters
-    if "port" in params and "rpc_port" not in params:
-        return connect_fn(name=name, address=address, port=rpc_port)
-    return connect_fn(
-        name=name, address=address, rpc_port=rpc_port, stream_port=stream_port
-    )
-
-
 class KspConnection:
     """One kRPC connection dedicated to a single vessel.
 
@@ -60,8 +35,7 @@ class KspConnection:
     Keyword Args:
         name: Display name shown in the in-game kRPC window.
         address: Server hostname or IP.
-        rpc_port: kRPC RPC port (default 50000).
-        stream_port: kRPC stream port (default 50001).
+        port: kRPC server port (default 50000).
         telemetry_hz: Snapshot publishing frequency.
     """
 
@@ -70,17 +44,10 @@ class KspConnection:
         *,
         name: str,
         address: str = "127.0.0.1",
-        rpc_port: int = 50000,
-        stream_port: int = 50001,
+        port: int = 50000,
         telemetry_hz: float = 20.0,
     ) -> None:
-        self._client = connect_krpc(
-            krpc.connect,
-            name=name,
-            address=address,
-            rpc_port=rpc_port,
-            stream_port=stream_port,
-        )
+        self._client: Any = krpc.connect(name=name, address=address, port=port)
         self._name = name
         self._telemetry_hz = telemetry_hz
         self._vessel: Any = None
@@ -155,7 +122,7 @@ class KspConnection:
                 vessel_name, [v.situation.name for v in matches]
             )
         self._vessel = matches[0]
-        self._controls = VesselControls(matches[0])
+        self._controls = VesselControls(matches[0], client=self._client)
 
     def register_target(self, *, lon: float, lat: float) -> None:
         """Build a landing-site reference frame at (*lon*, *lat*) on the
@@ -244,6 +211,8 @@ class KspConnection:
                 telemetry_hz=self._telemetry_hz,
             )
             self._telemetry.start()
+            if self._controls is not None:
+                self._controls.warmup()
             self._started = True
 
     def snapshot(self) -> FlightState | None:
@@ -257,6 +226,19 @@ class KspConnection:
             return None
         with PROFILER.section("io.snapshot"):
             return telemetry.get()
+
+    def wait_for_snapshot(
+        self,
+        *,
+        after_ut: float | None = None,
+        timeout: float | None = None,
+    ) -> FlightState | None:
+        """Block until a telemetry snapshot newer than *after_ut* arrives."""
+        telemetry = self._telemetry
+        if telemetry is None:
+            return None
+        with PROFILER.section("io.wait_snapshot"):
+            return telemetry.wait_for_snapshot(after_ut=after_ut, timeout=timeout)
 
     @property
     def telemetry_error(self) -> BaseException | None:

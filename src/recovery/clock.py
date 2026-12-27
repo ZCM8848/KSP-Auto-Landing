@@ -3,11 +3,47 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
+from typing import Any
 
 from .perf import PROFILER
+from .types import FlightState
 
 logger = logging.getLogger(__name__)
+
+
+def wait_initial_snapshot(
+    handle: Any,
+    *,
+    timeout: float = 10.0,
+    cancel_event: threading.Event | None = None,
+) -> FlightState | None:
+    """Wait until *handle* publishes its first telemetry snapshot.
+
+    Uses ``handle.wait_for_snapshot`` when available (event-driven wakeups) and
+    falls back to polling ``handle.snapshot()`` every 20 ms for minimal test
+    doubles.  Returns ``None`` only when *cancel_event* is set.
+    """
+    deadline = time.monotonic() + float(timeout)
+    wait_fn = getattr(handle, "wait_for_snapshot", None)
+    while time.monotonic() < deadline:
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        err = handle.telemetry_error
+        if err is not None:
+            raise RuntimeError(f"telemetry failed while waiting for snapshot: {err}")
+        if callable(wait_fn):
+            rem = min(max(deadline - time.monotonic(), 0.0), 0.1)
+            snap: FlightState | None = wait_fn(timeout=rem)
+            if snap is not None:
+                return snap
+            continue
+        snap = handle.snapshot()
+        if snap is not None:
+            return snap
+        time.sleep(0.02)
+    raise RuntimeError(f"no telemetry snapshot received within {float(timeout):.1f} s")
 
 
 class FramePacer:
@@ -114,3 +150,34 @@ class FramePacer:
                 dt = min(dt, self._max_dt)
             self._prev = now
             return dt
+
+    def next_snapshot(
+        self,
+        handle: Any,
+        *,
+        after_ut: float | None = None,
+        max_wait: float = 0.05,
+    ) -> FlightState | None:
+        """Wait for the next snapshot while enforcing minimum frame spacing.
+
+        On event-driven handles (``wait_for_snapshot``), sleeps only the
+        remaining period since the previous tick and then blocks until a
+        snapshot newer than *after_ut* arrives, eliminating duplicate-UT polling.
+        Handles without ``wait_for_snapshot`` fall back to :meth:`tick` +
+        ``handle.snapshot()``.
+        """
+        wait_fn = getattr(handle, "wait_for_snapshot", None)
+        if not callable(wait_fn):
+            self.tick()
+            snap: FlightState | None = handle.snapshot()
+            return snap
+        if self._prev is not None:
+            rem_period = self.period - (time.monotonic() - self._prev)
+            if rem_period > 0.0:
+                with PROFILER.section("pace.sleep"):
+                    time.sleep(rem_period)
+        wait_timeout = min(max(self.period, 0.02), float(max_wait))
+        snap = wait_fn(after_ut=after_ut, timeout=wait_timeout)
+        if snap is not None:
+            self._prev = time.monotonic()
+        return snap

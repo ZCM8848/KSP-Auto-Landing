@@ -8,10 +8,11 @@ high-frequency control loops.
 from __future__ import annotations
 
 import logging
-from math import sqrt
+from math import cos, radians, sqrt
 from typing import Any
 
 from ..perf import PROFILER
+from ._compiled_controls import CompiledControlBundle, supports_compile
 from .exceptions import InvalidState
 from .reference_frames import DirectionTransform
 
@@ -48,7 +49,14 @@ class VesselControls:
     via the ``raw`` and ``auto_pilot`` escape-hatch properties.
     """
 
-    def __init__(self, vessel: Any) -> None:
+    def __init__(
+        self,
+        vessel: Any,
+        *,
+        client: Any = None,
+        throttle_deadband: float = 1e-3,
+        direction_deadband_deg: float = 0.02,
+    ) -> None:
         """*vessel* is a kRPC ``Vessel`` remote object from which the
         gateway obtains ``.control`` and ``.auto_pilot``.
 
@@ -61,12 +69,44 @@ class VesselControls:
         self._last_ref_frame: Any = None
         self._ap_engaged: bool | None = None
         self._frame_aliases: list[tuple[Any, Any, DirectionTransform]] = []
+        self._throttle_deadband = max(float(throttle_deadband), 0.0)
+        self._cos_dir_deadband = cos(radians(max(float(direction_deadband_deg), 0.0)))
+        self._compiled: CompiledControlBundle | None = (
+            CompiledControlBundle(client, self._control, self._auto_pilot)
+            if supports_compile(client)
+            else None
+        )
         # Last raw values written through this gateway.  Re-issuing an
         # unchanged kRPC control write costs a full server round-trip (the
-        # throttle alone measured ~8 ms per frame in the aero phase), so
+        # throttle alone measured ~20 ms per frame in live flight), so
         # redundant writes are suppressed.  The cache is cleared after staging
         # / action-group changes, which can alter control state externally.
         self._written: dict[str, Any] = {}
+
+    def _throttle_unchanged(self, value: float) -> bool:
+        prev = self._written.get("throttle", _MISSING)
+        if prev is _MISSING:
+            return False
+        if prev == value:
+            return True
+        if value in (0.0, 1.0):
+            return False
+        return abs(value - float(prev)) < self._throttle_deadband
+
+    def _direction_unchanged(self, key: str, vec: Vec3) -> bool:
+        prev = self._written.get(key, _MISSING)
+        if prev is _MISSING:
+            return False
+        if prev == vec:
+            return True
+        if self._cos_dir_deadband >= 1.0:
+            return False
+        dot = prev[0] * vec[0] + prev[1] * vec[1] + prev[2] * vec[2]
+        prev_n2 = prev[0] * prev[0] + prev[1] * prev[1] + prev[2] * prev[2]
+        vec_n2 = vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2]
+        if prev_n2 <= 0.0 or vec_n2 <= 0.0:
+            return False
+        return bool(dot >= self._cos_dir_deadband * sqrt(prev_n2 * vec_n2))
 
     def _cached_attr(self, key: str, value: Any, target: Any, attr: str) -> None:
         """Write ``setattr(target, attr, value)`` unless *key* already holds *value*."""
@@ -139,7 +179,10 @@ class VesselControls:
     @throttle.setter
     def throttle(self, value: float) -> None:
         v = min(1.0, max(0.0, float(value)))
-        self._cached_attr("throttle", v, self._control, "throttle")
+        if self._throttle_unchanged(v):
+            return
+        self._control.throttle = v
+        self._written["throttle"] = v
 
     # -- raw stick inputs ---------------------------------------------------
 
@@ -323,9 +366,6 @@ class VesselControls:
                 is the zero vector.
         """
         with PROFILER.section("ctl.apply"):
-            if throttle is not None:
-                with PROFILER.section("ctl.throttle"):
-                    self.throttle = throttle
             if pitch is not None:
                 self.pitch = pitch
             if yaw is not None:
@@ -343,12 +383,20 @@ class VesselControls:
             if brakes is not None:
                 self.brakes = brakes
             if target_direction is not None:
-                self._point_at(
-                    target_direction,
+                self._apply_attitude_and_throttle(
+                    throttle=throttle,
+                    direction=target_direction,
                     up=up,
                     roll_angle=roll_angle,
                     reference_frame=reference_frame,
                 )
+            elif throttle is not None:
+                with PROFILER.section("ctl.throttle"):
+                    self.throttle = throttle
+
+    def warmup(self) -> bool:
+        """Precompile kRPC 0.9.0 atomic control expressions before liftoff."""
+        return self._compiled is not None and self._compiled.warmup()
 
     def _set_reference_frame(self, reference_frame: Any) -> None:
         try:
@@ -356,40 +404,31 @@ class VesselControls:
         except Exception as exc:
             if not _is_destroyed_object_error(exc):
                 raise
-            reset = getattr(self._auto_pilot, "reset", None)
-            if callable(reset):
-                try:
-                    reset()
-                    self._written.clear()
-                    self._ap_engaged = False
-                    self._auto_pilot.reference_frame = reference_frame
-                except Exception as reset_exc:
-                    if not _is_destroyed_object_error(reset_exc):
-                        raise
-                    raise InvalidState(
-                        "vessel AutoPilot holds a destroyed reference frame from a prior "
-                        "kRPC session that cannot be cleared remotely in kRPC 0.8; "
-                        "quickload or reload the flight scene to reset the vessel"
-                    ) from reset_exc
-            else:
+            try:
+                self._auto_pilot.reset()
+                self._written.clear()
+                self._ap_engaged = False
+                self._auto_pilot.reference_frame = reference_frame
+            except Exception as reset_exc:
+                if not _is_destroyed_object_error(reset_exc):
+                    raise
                 raise InvalidState(
                     "vessel AutoPilot holds a destroyed reference frame from a prior "
-                    "kRPC session; quickload or reload the flight scene to reset the vessel"
-                ) from exc
+                    "kRPC session that cannot be cleared remotely; "
+                    "quickload or reload the flight scene to reset the vessel"
+                ) from reset_exc
         self._last_ref_frame = reference_frame
         # Changing reference_frame re-interprets stored target vectors in kRPC,
         # so invalidate cached attitude targets to guarantee fresh writes.
         for key in ("target_direction", "up_reference", "target_roll"):
             self._written.pop(key, None)
 
-    def _point_at(
+    def _prepare_attitude(
         self,
         direction: Vec3,
-        *,
         up: Vec3 | None,
-        roll_angle: float | None,
         reference_frame: Any,
-    ) -> None:
+    ) -> tuple[Vec3, Vec3 | None]:
         if reference_frame is None:
             raise ValueError("reference_frame is required when commanding target_direction")
         norm = sqrt(sum(component * component for component in direction))
@@ -410,26 +449,158 @@ class VesselControls:
         with PROFILER.section("ctl.refframe"):
             if backing_frame != self._last_ref_frame:
                 self._set_reference_frame(backing_frame)
-        if up_vec is not None:
-            with PROFILER.section("ctl.up"):
-                self._cached_attr("up_reference", up_vec, self._auto_pilot, "up_reference")
-        with PROFILER.section("ctl.dir"):
-            self._cached_attr("target_direction", unit_dir, self._auto_pilot, "target_direction")
-        if roll_angle is not None:
-            roll_val = float(roll_angle)
-            with PROFILER.section("ctl.roll"):
-                self._cached_attr("target_roll", roll_val, self._auto_pilot, "target_roll")
-        if self._ap_engaged is not True:
-            if self._ap_engaged is None:
-                with PROFILER.section("ctl.engaged"):
-                    engaged = self.auto_pilot_engaged
-            else:
-                engaged = False
+        return unit_dir, up_vec
+
+    def _resolve_engage_needed(self) -> bool:
+        if self._ap_engaged is True:
+            return False
+        if self._ap_engaged is None:
+            with PROFILER.section("ctl.engaged"):
+                engaged = self.auto_pilot_engaged
             if engaged:
                 self._ap_engaged = True
-            else:
-                with PROFILER.section("ctl.engage"):
-                    self.engage_auto_pilot()
+                return False
+        return True
+
+    def _record_attitude_written(
+        self,
+        unit_dir: Vec3,
+        up_vec: Vec3,
+        roll_val: float,
+        *,
+        throttle: float | None = None,
+        engaged: bool = False,
+    ) -> None:
+        if throttle is not None:
+            self._written["throttle"] = throttle
+        self._written["up_reference"] = up_vec
+        self._written["target_direction"] = unit_dir
+        self._written["target_roll"] = roll_val
+        if engaged:
+            self._ap_engaged = True
+
+    def _dispatch_compiled(
+        self,
+        *,
+        clamped_thr: float | None,
+        unit_dir: Vec3,
+        up_vec: Vec3 | None,
+        roll_val: float | None,
+        thr_dirty: bool,
+        dir_dirty: bool,
+        up_dirty: bool,
+        roll_dirty: bool,
+        need_engage: bool,
+    ) -> tuple[bool, bool, bool, bool, bool]:
+        compiled = self._compiled
+        if compiled is None:
+            return thr_dirty, dir_dirty, up_dirty, roll_dirty, need_engage
+
+        if (
+            thr_dirty
+            and clamped_thr is not None
+            and dir_dirty
+            and not (up_dirty or roll_dirty or need_engage)
+        ):
+            with PROFILER.section("ctl.batch"):
+                batched = compiled.run_throttle_and_direction(clamped_thr, unit_dir)
+            if batched:
+                self._written["throttle"] = clamped_thr
+                self._written["target_direction"] = unit_dir
+                return False, False, up_dirty, roll_dirty, need_engage
+        elif (
+            up_vec is not None
+            and roll_val is not None
+            and thr_dirty
+            and clamped_thr is not None
+            and (dir_dirty or up_dirty or roll_dirty or need_engage)
+        ):
+            with PROFILER.section("ctl.batch"):
+                batched = compiled.run_throttle_and_attitude(
+                    clamped_thr, unit_dir, up_vec, roll_val, need_engage
+                )
+            if batched:
+                self._record_attitude_written(
+                    unit_dir, up_vec, roll_val, throttle=clamped_thr, engaged=need_engage
+                )
+                return False, False, False, False, False
+        elif (
+            up_vec is not None
+            and roll_val is not None
+            and not thr_dirty
+            and (int(dir_dirty) + int(up_dirty) + int(roll_dirty) + int(need_engage)) >= 2
+        ):
+            with PROFILER.section("ctl.batch"):
+                batched = compiled.run_attitude(unit_dir, up_vec, roll_val, need_engage)
+            if batched:
+                self._record_attitude_written(unit_dir, up_vec, roll_val, engaged=need_engage)
+                return thr_dirty, False, False, False, False
+        return thr_dirty, dir_dirty, up_dirty, roll_dirty, need_engage
+
+    def _apply_attitude_and_throttle(
+        self,
+        *,
+        throttle: float | None,
+        direction: Vec3,
+        up: Vec3 | None,
+        roll_angle: float | None,
+        reference_frame: Any,
+    ) -> None:
+        unit_dir, up_vec = self._prepare_attitude(direction, up, reference_frame)
+        clamped_thr = None if throttle is None else min(1.0, max(0.0, float(throttle)))
+        roll_val = None if roll_angle is None else float(roll_angle)
+        thr_dirty = clamped_thr is not None and not self._throttle_unchanged(clamped_thr)
+        dir_dirty = not self._direction_unchanged("target_direction", unit_dir)
+        up_dirty = up_vec is not None and not self._direction_unchanged("up_reference", up_vec)
+        roll_dirty = (
+            roll_val is not None and self._written.get("target_roll", _MISSING) != roll_val
+        )
+        need_engage = self._resolve_engage_needed()
+
+        thr_dirty, dir_dirty, up_dirty, roll_dirty, need_engage = self._dispatch_compiled(
+            clamped_thr=clamped_thr,
+            unit_dir=unit_dir,
+            up_vec=up_vec,
+            roll_val=roll_val,
+            thr_dirty=thr_dirty,
+            dir_dirty=dir_dirty,
+            up_dirty=up_dirty,
+            roll_dirty=roll_dirty,
+            need_engage=need_engage,
+        )
+
+        if thr_dirty and clamped_thr is not None:
+            with PROFILER.section("ctl.throttle"):
+                self._control.throttle = clamped_thr
+                self._written["throttle"] = clamped_thr
+
+        set_dir_up = getattr(self._auto_pilot, "set_direction_and_up", None)
+        if (
+            up_vec is not None
+            and roll_val is not None
+            and callable(set_dir_up)
+            and (up_dirty or (dir_dirty and roll_dirty))
+        ):
+            with PROFILER.section("ctl.attitude"):
+                set_dir_up(unit_dir, up_vec, roll_val)
+                self._record_attitude_written(unit_dir, up_vec, roll_val)
+        else:
+            if up_dirty and up_vec is not None:
+                with PROFILER.section("ctl.up"):
+                    self._auto_pilot.up_reference = up_vec
+                    self._written["up_reference"] = up_vec
+            if dir_dirty:
+                with PROFILER.section("ctl.dir"):
+                    self._auto_pilot.target_direction = unit_dir
+                    self._written["target_direction"] = unit_dir
+            if roll_dirty and roll_val is not None:
+                with PROFILER.section("ctl.roll"):
+                    self._auto_pilot.target_roll = roll_val
+                    self._written["target_roll"] = roll_val
+
+        if need_engage:
+            with PROFILER.section("ctl.engage"):
+                self.engage_auto_pilot()
 
     @property
     def target_smoothing_time(self) -> float:
@@ -486,15 +657,7 @@ class VesselControls:
 
     def reset_auto_pilot(self) -> None:
         """Reset kRPC AutoPilot state and detach from any client-owned frame."""
-        reset = getattr(self._auto_pilot, "reset", None)
-        if callable(reset):
-            reset()
-        else:
-            self.disengage_auto_pilot()
-            if self._last_ref_frame is not None:
-                surface_frame = getattr(self._vessel, "surface_reference_frame", None)
-                if surface_frame is not None and self._last_ref_frame != surface_frame:
-                    self._auto_pilot.reference_frame = surface_frame
+        self._auto_pilot.reset()
         self._written.clear()
         self._last_ref_frame = None
         self._ap_engaged = False
@@ -504,6 +667,10 @@ class VesselControls:
 
         This is the primitive behind ``ConnectionManager.abort_all``.
         """
+        if self._compiled is not None and self._compiled.run_cut_thrust():
+            self._written.clear()
+            self._ap_engaged = False
+            return
         self._control.throttle = 0.0
         self._control.pitch = 0.0
         self._control.yaw = 0.0

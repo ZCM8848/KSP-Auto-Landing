@@ -21,6 +21,10 @@ class FakeAutoPilot:
         self.target_smoothing_time = 0.0
         self.pitch_yaw_attenuation_angle = 1.0
 
+    def reset(self) -> None:
+        self.engaged = False
+        self.reference_frame = None
+
 
 class FakeControl:
     def __init__(self) -> None:
@@ -192,6 +196,7 @@ class FakeSpaceCenter:
 class FakeStream:
     def __init__(self, getter: Callable[[], Any]) -> None:
         self._getter = getter
+        self.rate = 0.0
         self.removed = False
 
     def remove(self) -> None:

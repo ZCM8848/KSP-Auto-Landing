@@ -1,4 +1,10 @@
-"""Streamed telemetry with coherent, rate-limited snapshot publishing."""
+"""Streamed telemetry with coherent, rate-limited snapshot publishing.
+
+Uses a single kRPC 0.9.0 compiled nested-tuple stream with event-driven wakeup
+when available, falling back cleanly to 29 rate-limited streams on kRPC 0.8.x.
+Both paths share :func:`_assemble_flight_state` to keep snapshot construction
+single-sourced.
+"""
 
 from __future__ import annotations
 
@@ -6,48 +12,170 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from ..types import FlightState, Quaternion, Situation, TorquePair, Vector3
+from ._compiled_controls import supports_compile
 
 logger = logging.getLogger(__name__)
 
 
 def _torque_pair(value: Any) -> TorquePair:
-    """Convert a kRPC ``available_*_torque`` 2-tuple of 3-vectors to a
-    :class:`TorquePair`."""
     return TorquePair(
-        Vector3(value[0][0], value[0][1], value[0][2]),
-        Vector3(value[1][0], value[1][1], value[1][2]),
+        Vector3(float(value[0][0]), float(value[0][1]), float(value[0][2])),
+        Vector3(float(value[1][0]), float(value[1][1]), float(value[1][2])),
     )
 
 
-def _vec3(values: dict[str, Any], name: str) -> Vector3:
-    """Extract a 3-vector stream value as a :class:`Vector3`."""
-    v = values[name]
-    return Vector3(float(v[0]), float(v[1]), float(v[2]))
+def _vec3(value: Any) -> Vector3:
+    return Vector3(float(value[0]), float(value[1]), float(value[2]))
 
 
-def _quat(values: dict[str, Any], name: str) -> Quaternion:
-    """Extract a quaternion stream value as a :class:`Quaternion`."""
-    q = values[name]
-    return Quaternion(float(q[0]), float(q[1]), float(q[2]), float(q[3]))
+def _quat(value: Any) -> Quaternion:
+    return Quaternion(float(value[0]), float(value[1]), float(value[2]), float(value[3]))
+
+
+def _assemble_flight_state(
+    *,
+    ut: Any,
+    met: Any,
+    position: Any,
+    velocity: Any,
+    velocity_surface: Any,
+    rotation: Any,
+    angular_velocity: Any,
+    direction: Any,
+    bottom_axis: Any,
+    rw_torque: Any,
+    rcs_torque: Any,
+    engine_torque: Any,
+    aero_torque: Any,
+    moment_of_inertia: Any,
+    altitude: Any,
+    surface_altitude: Any,
+    mass: Any,
+    dry_mass: Any,
+    thrust: Any,
+    available_thrust: Any,
+    max_thrust: Any,
+    max_vacuum_thrust: Any,
+    specific_impulse: Any,
+    throttle: Any,
+    situation: Any,
+    loaded: Any,
+    packed: Any,
+    atmosphere_density: Any,
+    atmosphere_depth: float,
+    frame: Any,
+) -> FlightState:
+    parsed_situation = Situation.from_krpc(situation)
+    mass_f = float(mass)
+    max_thrust_f = float(max_thrust)
+    return FlightState(
+        ut=float(ut),
+        met=float(met),
+        position=_vec3(position),
+        velocity=_vec3(velocity),
+        velocity_surface=_vec3(velocity_surface),
+        rotation=_quat(rotation),
+        angular_velocity=_vec3(angular_velocity),
+        direction=_vec3(direction),
+        bottom_axis=_vec3(bottom_axis),
+        available_reaction_wheel_torque=_torque_pair(rw_torque),
+        available_rcs_torque=_torque_pair(rcs_torque),
+        available_engine_torque=_torque_pair(engine_torque),
+        available_control_surface_torque=_torque_pair(aero_torque),
+        moment_of_inertia=_vec3(moment_of_inertia),
+        altitude=float(altitude),
+        surface_altitude=float(surface_altitude),
+        mass=mass_f,
+        dry_mass=float(dry_mass),
+        thrust=float(thrust),
+        available_thrust=float(available_thrust),
+        max_thrust=max_thrust_f,
+        max_vacuum_thrust=float(max_vacuum_thrust),
+        specific_impulse=float(specific_impulse),
+        max_acceleration=max_thrust_f / mass_f if mass_f > 0.0 else 0.0,
+        throttle=float(throttle),
+        situation=parsed_situation,
+        loaded=bool(loaded),
+        packed=bool(packed),
+        landed=parsed_situation in (Situation.LANDED, Situation.PRE_LAUNCH, Situation.SPLASHED),
+        atmosphere_density=float(atmosphere_density),
+        atmosphere_depth=float(atmosphere_depth),
+        frame=frame,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _CompiledTelemetrySpec:
+    expression: Any
+    atmosphere_depth: float
+
+
+def _compile_telemetry_stream(client: Any, vessel: Any, frame: Any) -> _CompiledTelemetrySpec:
+    """Compile all 28 dynamic ``FlightState`` fields into a nested tuple.
+
+    kRPC 0.9.0 limits each flat tuple to 7 elements, so fields are grouped into
+    5 inner tuples (sizes 7, 6, 7, 3, 5) evaluated atomically in one Unity tick.
+    ``atmosphere_depth`` is static per celestial body and sampled once here.
+    """
+    space_center = client.space_center
+    surface = vessel.surface_reference_frame
+    vframe = vessel.reference_frame
+    flight = vessel.flight(surface)
+    control = vessel.control
+    atmosphere_depth = float(vessel.orbit.body.atmosphere_depth)
+
+    def _read_telemetry() -> Any:
+        return (
+            (
+                space_center.ut,
+                vessel.met,
+                vessel.mass,
+                vessel.dry_mass,
+                control.throttle,
+                vessel.situation,
+                vessel.loaded,
+            ),
+            (
+                vessel.position(frame),
+                vessel.velocity(frame),
+                vessel.velocity(surface),
+                vessel.rotation(frame),
+                vessel.angular_velocity(frame),
+                vessel.direction(frame),
+            ),
+            (
+                space_center.transform_direction((0.0, 0.0, 1.0), vframe, frame),
+                flight.mean_altitude,
+                flight.surface_altitude,
+                flight.atmosphere_density,
+                vessel.thrust,
+                vessel.available_thrust,
+                vessel.max_thrust,
+            ),
+            (
+                vessel.max_vacuum_thrust,
+                vessel.specific_impulse,
+                vessel.packed,
+            ),
+            (
+                vessel.moment_of_inertia,
+                vessel.available_reaction_wheel_torque,
+                vessel.available_rcs_torque,
+                vessel.available_engine_torque,
+                vessel.available_control_surface_torque,
+            ),
+        )
+
+    expr = client.compile(_read_telemetry)
+    return _CompiledTelemetrySpec(expression=expr, atmosphere_depth=atmosphere_depth)
 
 
 class Telemetry:
-    """Stream-based telemetry aggregator for a single vessel.
-
-    Registers kRPC streams for position, velocity, attitude, mass, thrust,
-    throttle, situation, and atmosphere density.  A background thread polls
-    the stream cache at *telemetry_hz* and builds frozen
-    :class:`FlightState` snapshots.
-
-    Keyword Args:
-        client: kRPC ``Client`` for this vessel.
-        vessel: Resolved kRPC ``Vessel``.
-        frame: Reference frame to express position/velocity/rotation in.
-        telemetry_hz: Snapshot publication frequency.
-    """
+    """Stream-based telemetry aggregator for a single vessel."""
 
     def __init__(
         self,
@@ -60,21 +188,22 @@ class Telemetry:
         self._client = client
         self._vessel = vessel
         self._frame = frame
-        self._telemetry_interval = 1.0 / telemetry_hz
+        self._telemetry_hz = float(telemetry_hz)
+        self._telemetry_interval = 1.0 / self._telemetry_hz
         self._streams: list[tuple[str, Any]] = []
+        self._compiled_stream: Any = None
+        self._compiled_mode = False
+        self._atmosphere_depth = 0.0
         self._snapshot: FlightState | None = None
         self._error: BaseException | None = None
         self._lock = threading.Lock()
+        self._snapshot_cond = threading.Condition(self._lock)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
     @property
     def last_error(self) -> BaseException | None:
-        """The fatal stream/thread error, or ``None`` while healthy.
-
-        A dead telemetry thread would otherwise silently leave ``get()``
-        returning the last snapshot forever; callers can poll this and abort.
-        """
+        """The fatal stream/thread error, or ``None`` while healthy."""
         with self._lock:
             return self._error
 
@@ -85,16 +214,17 @@ class Telemetry:
         self._thread.start()
 
     def stop(self) -> None:
-        """Signal the background thread to exit, join it, and remove all
-        streams from the server.
-
-        If the thread is mid-``sleep`` when the stop flag is set, ``join``
-        waits up to one extra telemetry interval for it to wake.  If the
-        thread does not exit within the join timeout (e.g. stuck on a blocked
-        stream read), the streams are left in place rather than removed
-        concurrently with a live read.
-        """
+        """Signal the background thread to exit, join it, and remove all streams."""
         self._stop.set()
+        with self._snapshot_cond:
+            self._snapshot_cond.notify_all()
+        if self._compiled_mode:
+            stream_cond = getattr(self._client, "stream_update_condition", None)
+            if stream_cond is not None and stream_cond.acquire(blocking=False):
+                try:
+                    stream_cond.notify_all()
+                finally:
+                    stream_cond.release()
         thread = self._thread
         if thread is not None:
             thread.join(timeout=2.0)
@@ -107,24 +237,66 @@ class Telemetry:
                     stream.remove()
                 except Exception:
                     logger.warning(
-                        "failed to remove telemetry stream %r during stop", name,
+                        "failed to remove telemetry stream %r during stop",
+                        name,
                         exc_info=True,
                     )
         finally:
             self._streams.clear()
+            self._compiled_stream = None
+            self._compiled_mode = False
 
     def get(self) -> FlightState | None:
         """Return the latest snapshot, or ``None`` before the first frame."""
         with self._lock:
             return self._snapshot
 
+    def wait_for_snapshot(
+        self,
+        *,
+        after_ut: float | None = None,
+        timeout: float | None = None,
+    ) -> FlightState | None:
+        """Block until a snapshot newer than *after_ut* arrives, error, or stop."""
+        deadline = None if timeout is None else time.monotonic() + max(float(timeout), 0.0)
+        with self._snapshot_cond:
+            while True:
+                snap = self._snapshot
+                if snap is not None and (after_ut is None or float(snap.ut) > after_ut):
+                    return snap
+                if self._error is not None or self._stop.is_set():
+                    return snap
+                if deadline is None:
+                    self._snapshot_cond.wait()
+                    continue
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return snap
+                self._snapshot_cond.wait(timeout=rem)
+
     def _register(self, name: str, func: Callable[..., Any], *args: Any) -> None:
-        # kRPC >= 0.7 streams start server-side on creation; there is no
-        # ``Stream.start()`` any more.
         stream = self._client.add_stream(func, *args)
+        stream.rate = self._telemetry_hz
         self._streams.append((name, stream))
 
     def _register_streams(self) -> None:
+        if supports_compile(self._client):
+            try:
+                spec = _compile_telemetry_stream(self._client, self._vessel, self._frame)
+                stream = self._client.add_stream(spec.expression)
+                stream.rate = self._telemetry_hz
+                self._compiled_stream = stream
+                self._atmosphere_depth = spec.atmosphere_depth
+                self._compiled_mode = True
+                self._streams = [("telemetry", stream)]
+                return
+            except Exception as exc:  # noqa: BLE001 - fall back to kRPC 0.8.x streams
+                logger.warning(
+                    "Compiled telemetry stream failed; falling back to 29 streams: %s",
+                    exc,
+                )
+        self._compiled_stream = None
+        self._compiled_mode = False
         vessel = self._vessel
         space_center = self._client.space_center
         surface = vessel.surface_reference_frame
@@ -168,67 +340,118 @@ class Telemetry:
         add("packed", getattr, vessel, "packed")
 
     def _run(self) -> None:
+        stream_cond = getattr(self._client, "stream_update_condition", None)
+        wait_fn = getattr(self._client, "wait_for_stream_update", None)
+        use_event_wait = self._compiled_mode and stream_cond is not None and callable(wait_fn)
+        wait_timeout = min(max(self._telemetry_interval * 2.0, 0.05), 0.25)
         while not self._stop.is_set():
             try:
                 snapshot = self._build_snapshot()
             except Exception as exc:  # noqa: BLE001 - surface the failure
-                # Store for callers that poll ``last_error`` …
-                with self._lock:
+                with self._snapshot_cond:
                     self._error = exc
-                # … and log so the failure is visible even if nobody polls.
-                # ``Exception`` (not ``BaseException``) so that Ctrl-C /
-                # SystemExit still propagate and tear the process down.
+                    self._stop.set()
+                    self._snapshot_cond.notify_all()
                 logger.error(
                     "telemetry thread terminating after build failure: %s",
                     exc,
                     exc_info=True,
                 )
-                self._stop.set()
                 return
-            with self._lock:
-                self._snapshot = snapshot
-            # Block until the next frame boundary.  ``time.sleep`` paces far
-            # more accurately on Windows than ``Event.wait`` (which rounds up
-            # to ~15.6 ms timer-resolution ticks).  The cost: ``stop()`` may
-            # wait up to one full telemetry interval for the sleep to finish.
-            time.sleep(self._telemetry_interval)
+            if snapshot is not None:
+                with self._snapshot_cond:
+                    self._snapshot = snapshot
+                    self._snapshot_cond.notify_all()
+            if self._stop.is_set():
+                return
+            if use_event_wait and stream_cond is not None and callable(wait_fn):
+                with stream_cond:
+                    if self._stop.is_set():
+                        return
+                    wait_fn(timeout=wait_timeout)
+            else:
+                time.sleep(self._telemetry_interval)
 
-    def _build_snapshot(self) -> FlightState:
-        values = {name: stream() for name, stream in self._streams}
-        situation = Situation.from_krpc(values["situation"])
-        mass = float(values["mass"])
-        max_thrust = float(values["max_thrust"])
-        return FlightState(
-            ut=float(values["ut"]),
-            met=float(values["met"]),
-            position=_vec3(values, "position"),
-            velocity=_vec3(values, "velocity"),
-            velocity_surface=_vec3(values, "velocity_surface"),
-            rotation=_quat(values, "rotation"),
-            angular_velocity=_vec3(values, "angular_velocity"),
-            direction=_vec3(values, "direction"),
-            bottom_axis=_vec3(values, "bottom_axis"),
-            available_reaction_wheel_torque=_torque_pair(values["available_reaction_wheel_torque"]),
-            available_rcs_torque=_torque_pair(values["available_rcs_torque"]),
-            available_engine_torque=_torque_pair(values["available_engine_torque"]),
-            available_control_surface_torque=_torque_pair(values["available_control_surface_torque"]),
-            moment_of_inertia=_vec3(values, "moment_of_inertia"),
-            altitude=float(values["altitude"]),
-            surface_altitude=float(values["surface_altitude"]),
+    def _build_snapshot(self) -> FlightState | None:
+        if self._compiled_mode:
+            raw = self._compiled_stream()
+            if raw is None:
+                return None
+            g0, g1, g2, g3, g4 = raw
+            ut, met, mass, dry_mass, throttle, situation, loaded = g0
+            position, velocity, velocity_surface, rotation, angular_velocity, direction = g1
+            (
+                bottom_axis,
+                altitude,
+                surface_altitude,
+                atmosphere_density,
+                thrust,
+                available_thrust,
+                max_thrust,
+            ) = g2
+            max_vacuum_thrust, specific_impulse, packed = g3
+            moment_of_inertia, rw_torque, rcs_torque, engine_torque, aero_torque = g4
+            atmosphere_depth = self._atmosphere_depth
+        else:
+            values = {name: stream() for name, stream in self._streams}
+            ut = values["ut"]
+            met = values["met"]
+            position = values["position"]
+            velocity = values["velocity"]
+            velocity_surface = values["velocity_surface"]
+            rotation = values["rotation"]
+            angular_velocity = values["angular_velocity"]
+            direction = values["direction"]
+            bottom_axis = values["bottom_axis"]
+            rw_torque = values["available_reaction_wheel_torque"]
+            rcs_torque = values["available_rcs_torque"]
+            engine_torque = values["available_engine_torque"]
+            aero_torque = values["available_control_surface_torque"]
+            moment_of_inertia = values["moment_of_inertia"]
+            altitude = values["altitude"]
+            surface_altitude = values["surface_altitude"]
+            mass = values["mass"]
+            dry_mass = values["dry_mass"]
+            thrust = values["thrust"]
+            available_thrust = values["available_thrust"]
+            max_thrust = values["max_thrust"]
+            max_vacuum_thrust = values["max_vacuum_thrust"]
+            specific_impulse = values["specific_impulse"]
+            throttle = values["throttle"]
+            situation = values["situation"]
+            loaded = values["loaded"]
+            packed = values["packed"]
+            atmosphere_density = values["atmosphere_density"]
+            atmosphere_depth = float(values["atmosphere_depth"])
+        return _assemble_flight_state(
+            ut=ut,
+            met=met,
+            position=position,
+            velocity=velocity,
+            velocity_surface=velocity_surface,
+            rotation=rotation,
+            angular_velocity=angular_velocity,
+            direction=direction,
+            bottom_axis=bottom_axis,
+            rw_torque=rw_torque,
+            rcs_torque=rcs_torque,
+            engine_torque=engine_torque,
+            aero_torque=aero_torque,
+            moment_of_inertia=moment_of_inertia,
+            altitude=altitude,
+            surface_altitude=surface_altitude,
             mass=mass,
-            dry_mass=float(values["dry_mass"]),
-            thrust=float(values["thrust"]),
-            available_thrust=float(values["available_thrust"]),
+            dry_mass=dry_mass,
+            thrust=thrust,
+            available_thrust=available_thrust,
             max_thrust=max_thrust,
-            max_vacuum_thrust=float(values["max_vacuum_thrust"]),
-            specific_impulse=float(values["specific_impulse"]),
-            max_acceleration=max_thrust / mass if mass > 0.0 else 0.0,
-            throttle=float(values["throttle"]),
+            max_vacuum_thrust=max_vacuum_thrust,
+            specific_impulse=specific_impulse,
+            throttle=throttle,
             situation=situation,
-            loaded=bool(values["loaded"]),
-            packed=bool(values["packed"]),
-            landed=situation in (Situation.LANDED, Situation.PRE_LAUNCH, Situation.SPLASHED),
-            atmosphere_density=float(values["atmosphere_density"]),
-            atmosphere_depth=float(values["atmosphere_depth"]),
+            loaded=loaded,
+            packed=packed,
+            atmosphere_density=atmosphere_density,
+            atmosphere_depth=atmosphere_depth,
             frame=self._frame,
         )

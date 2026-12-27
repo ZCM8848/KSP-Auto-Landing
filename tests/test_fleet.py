@@ -295,3 +295,37 @@ def test_fleet_runner_barrier_aborts_cleanly_on_startup_failure() -> None:
     assert not results["bad"].ok
     assert not results["good"].ok
     assert isinstance(results["good"].error, threading.BrokenBarrierError)
+
+
+def test_fleet_runner_uses_event_driven_wait_for_snapshot() -> None:
+    class _EventHandle(_FakeHandle):
+        def __init__(self) -> None:
+            super().__init__(start_ut=10.0, step_ut=0.05)
+            self.wait_calls = 0
+
+        def wait_for_snapshot(
+            self,
+            *,
+            after_ut: float | None = None,
+            timeout: float | None = None,
+        ) -> FlightState | None:
+            del after_ut, timeout
+            self.wait_calls += 1
+            return self.snapshot()
+
+    handle = _EventHandle()
+    mission = _CountingMission("ev", ticks_to_done=4)
+    with FleetRunner() as runner:
+        runner.add(
+            BoosterTask(
+                booster_id="ev",
+                handle=handle,
+                mission=mission,
+                reference_frame=object(),
+                up_ref=(1.0, 0.0, 0.0),
+                control_hz=200.0,
+            )
+        )
+        results = runner.run_all()
+    assert results["ev"].ok
+    assert handle.wait_calls >= 4

@@ -1,6 +1,6 @@
 """Extensible multi-booster kRPC rocket recovery framework."""
 
-from .clock import FramePacer
+from .clock import FramePacer, wait_initial_snapshot
 from .fleet import (
     BoosterResult,
     BoosterTask,
@@ -34,6 +34,7 @@ __all__ = [
     "FleetRunner",
     "FleetState",
     "FramePacer",
+    "wait_initial_snapshot",
     "ConnectionManager",
     "PhysicsBubbleGuard",
     "VesselHandle",

@@ -25,7 +25,14 @@ from typing import Any, TextIO
 
 import numpy as np
 
-from recovery import AsyncDebugDrawer, ConnectionManager, FlightState, FramePacer, VesselHandle
+from recovery import (
+    AsyncDebugDrawer,
+    ConnectionManager,
+    FlightState,
+    FramePacer,
+    VesselHandle,
+    wait_initial_snapshot,
+)
 from recovery.data.targets import (
     LAUNCHPAD_JNSQ,
     LAUNCHPAD_STOCK,
@@ -82,16 +89,10 @@ _CSV_COLUMNS = [
 
 
 def _wait_for_snapshot(booster: VesselHandle, *, timeout: float = 10.0) -> FlightState:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        err = booster.telemetry_error
-        if err is not None:
-            raise RuntimeError(f"telemetry failed while waiting for snapshot: {err}")
-        snap = booster.snapshot()
-        if snap is not None:
-            return snap
-        time.sleep(0.02)
-    raise RuntimeError(f"no telemetry snapshot received within {timeout:.1f} s")
+    snap = wait_initial_snapshot(booster, timeout=timeout)
+    if snap is None:
+        raise RuntimeError(f"no telemetry snapshot received within {timeout:.1f} s")
+    return snap
 
 
 def _horizontal_up_ref(state: FlightState) -> tuple[float, float, float]:
@@ -526,8 +527,7 @@ def main(argv: list[str] | None = None) -> int:
             beta_ref_speed=beta_ref_speed,
         )
         b.controls.target_smoothing_time = caps_init.autopilot_smoothing_s
-        if hasattr(b.controls.auto_pilot, "pitch_yaw_attenuation_angle"):
-            b.controls.pitch_yaw_attenuation_angle = caps_init.autopilot_attenuation_deg
+        b.controls.pitch_yaw_attenuation_angle = caps_init.autopilot_attenuation_deg
         cfg = GrasshopperConfig(
             mode=base_cfg.mode,
             hop_altitude=base_cfg.hop_altitude,
@@ -616,12 +616,11 @@ def main(argv: list[str] | None = None) -> int:
             )
             try:
                 while True:
-                    pacer.tick()
+                    s = pacer.next_snapshot(b, after_ut=last_step_ut)
                     now_wall = time.monotonic()
                     tel_err = b.telemetry_error
                     if tel_err is not None:
                         raise RuntimeError(f"telemetry error: {tel_err}")
-                    s = b.snapshot()
                     if s is None:
                         continue
                     now_ut = float(s.ut)

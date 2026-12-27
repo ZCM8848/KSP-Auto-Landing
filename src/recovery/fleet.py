@@ -23,7 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from .clock import FramePacer
+from .clock import FramePacer, wait_initial_snapshot
 from .ksp import AsyncDebugDrawer
 from .missions.base import MissionCommandProtocol, MissionProtocol
 from .perf import PROFILER
@@ -335,19 +335,10 @@ class FleetRunner:
     def _wait_initial_snapshot(
         self, task: BoosterTask, cancel_event: threading.Event
     ) -> FlightState | None:
-        deadline = time.monotonic() + float(task.snapshot_timeout_s)
-        while time.monotonic() < deadline:
-            if cancel_event.is_set():
-                return None
-            err = task.handle.telemetry_error
-            if err is not None:
-                raise RuntimeError(f"telemetry failed while waiting for snapshot: {err}")
-            snap: FlightState | None = task.handle.snapshot()
-            if snap is not None:
-                return snap
-            time.sleep(0.02)
-        raise RuntimeError(
-            f"no telemetry snapshot received within {task.snapshot_timeout_s:.1f} s"
+        return wait_initial_snapshot(
+            task.handle,
+            timeout=float(task.snapshot_timeout_s),
+            cancel_event=cancel_event,
         )
 
     def _safe_cut_thrust(self, task: BoosterTask) -> None:
@@ -423,12 +414,11 @@ class FleetRunner:
                         )
                         return
 
-                    pacer.tick()
+                    s = pacer.next_snapshot(handle, after_ut=last_step_ut)
                     now_wall = time.monotonic()
                     tel_err = handle.telemetry_error
                     if tel_err is not None:
                         raise RuntimeError(f"telemetry error: {tel_err}")
-                    s: FlightState | None = handle.snapshot()
                     if s is None:
                         continue
                     if task.check_controllable and not handle.is_controllable():

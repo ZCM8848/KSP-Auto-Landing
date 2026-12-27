@@ -215,55 +215,45 @@ def test_abort_all_returns_failed_ids(monkeypatch: pytest.MonkeyPatch) -> None:
     km.close()
 
 
-def test_connect_krpc_v08_and_legacy_signatures() -> None:
-    """connect_krpc adapts to both kRPC >= 0.8 (port) and legacy (rpc/stream)."""
-    from recovery.ksp.connection import connect_krpc
-
+def test_connection_manager_uses_single_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ConnectionManager connects with kRPC >= 0.8 single ``port`` signature."""
     seen: list[dict[str, object]] = []
+    client = FakeClient([FakeVessel(name="Booster 1")])
 
-    def v08_connect(
-        name: str | None = None, address: str = "127.0.0.1", port: int = 50000
-    ) -> str:
+    def fake_connect(*, name: str, address: str, port: int) -> FakeClient:
         seen.append({"name": name, "address": address, "port": port})
-        return "v08"
+        return client
 
-    def legacy_connect(
-        name: str | None = None,
-        address: str = "127.0.0.1",
-        rpc_port: int = 50000,
-        stream_port: int = 50001,
-    ) -> str:
-        seen.append(
-            {
-                "name": name,
-                "address": address,
-                "rpc_port": rpc_port,
-                "stream_port": stream_port,
-            }
-        )
-        return "legacy"
-
-    assert (
-        connect_krpc(
-            v08_connect, name="b1", address="127.0.0.1", rpc_port=50000, stream_port=50001
-        )
-        == "v08"
-    )
-    assert (
-        connect_krpc(
-            legacy_connect, name="b1", address="127.0.0.1", rpc_port=50000, stream_port=50001
-        )
-        == "legacy"
-    )
+    monkeypatch.setattr("recovery.ksp.connection.krpc.connect", fake_connect)
+    monkeypatch.setattr("recovery.ksp.debug.krpc.connect", fake_connect)
+    with ConnectionManager(address="127.0.0.1", port=50123) as km:
+        km.add_booster("b1", "Booster 1")
+        km.enable_debug()
     assert seen == [
-        {"name": "b1", "address": "127.0.0.1", "port": 50000},
-        {
-            "name": "b1",
-            "address": "127.0.0.1",
-            "rpc_port": 50000,
-            "stream_port": 50001,
-        },
+        {"name": "recovery-b1", "address": "127.0.0.1", "port": 50123},
+        {"name": "recovery-debug", "address": "127.0.0.1", "port": 50123},
     ]
+
+
+def test_connection_start_precompiles_controls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """KspConnection.start() eagerly warms up compiled control expressions."""
+    from recovery.ksp.control import VesselControls
+
+    vessel = FakeVessel(name="Booster 1")
+    client = FakeClient([vessel])
+    warmed: list[int] = []
+    orig_warmup = VesselControls.warmup
+
+    def spy_warmup(self: VesselControls) -> bool:
+        warmed.append(1)
+        return orig_warmup(self)
+
+    monkeypatch.setattr(VesselControls, "warmup", spy_warmup)
+    monkeypatch.setattr("recovery.ksp.connection.krpc.connect", lambda **kw: client)
+    with ConnectionManager(address="127.0.0.1") as km:
+        km.add_booster("b1", "Booster 1")
+        km.start()
+    assert len(warmed) == 1
 
 
 def test_register_target_aliases_autopilot_to_body_frame(
@@ -301,7 +291,7 @@ def test_close_resets_autopilot_and_handles_stream_remove_error(
         vessel.auto_pilot.engaged = False
         vessel.auto_pilot.reference_frame = None
 
-    vessel.auto_pilot.reset = _reset  # type: ignore[attr-defined]
+    vessel.auto_pilot.reset = _reset  # type: ignore[method-assign]
     client = FakeClient([vessel])
     monkeypatch.setattr("recovery.ksp.connection.krpc.connect", lambda **kw: client)
 
@@ -395,4 +385,102 @@ def test_retarget_at_runtime_rebuilds_frame_and_telemetry(
             reference_frame=new_frame,
         )
         assert vessel.auto_pilot.reference_frame is vessel.orbit.body.reference_frame
+
+
+def test_compiled_nested_tuple_telemetry_and_wait_for_snapshot() -> None:
+    from recovery.ksp.telemetry import Telemetry
+
+    class _FakeCompiledStream:
+        def __init__(self, fn: Callable[[], Any]) -> None:
+            self._fn = fn
+            self.rate = 0.0
+            self.removed = False
+
+        def __call__(self) -> Any:
+            return self._fn()
+
+        def remove(self) -> None:
+            self.removed = True
+
+    class _FakeCompiledTelemetryClient(FakeClient):
+        def __init__(self, vessels: list[FakeVessel], *, ut: float = 100.0) -> None:
+            super().__init__(vessels, ut=ut)
+            self.compile_calls = 0
+            self.compiled_streams: list[_FakeCompiledStream] = []
+            self.wait_calls = 0
+            self.fail_compile = False
+
+        def compile(self, func: Callable[..., Any]) -> Callable[..., Any]:
+            self.compile_calls += 1
+            if self.fail_compile:
+                raise RuntimeError("compile unsupported")
+            return func
+
+        def run(self, expr: Callable[..., Any], *args: Any) -> Any:
+            return expr(*args)
+
+        def add_stream(self, func: Callable[..., Any], *args: Any) -> Any:
+            if not args and self.compile_calls > 0 and not self.fail_compile:
+                stream = _FakeCompiledStream(func)
+                self.compiled_streams.append(stream)
+                return stream
+            return super().add_stream(func, *args)
+
+        def wait_for_stream_update(self, timeout: float | None = None) -> bool:
+            self.wait_calls += 1
+            self.stream_update_condition.wait(timeout=min(timeout or 0.01, 0.01))
+            return True
+
+    vessel = FakeVessel(name="Booster 1")
+    client = _FakeCompiledTelemetryClient([vessel], ut=500.0)
+    tel = Telemetry(
+        client=client,
+        vessel=vessel,
+        frame=vessel.surface_reference_frame,
+        telemetry_hz=40.0,
+    )
+    tel.start()
+    try:
+        assert len(client.compiled_streams) == 1
+        assert client.compiled_streams[0].rate == 40.0
+        assert tel._compiled_mode is True
+        snap1 = tel.wait_for_snapshot(timeout=1.0)
+        assert snap1 is not None
+        assert snap1.ut == 500.0
+        assert snap1.position == Vector3(10.0, 20.0, 30.0)
+        assert snap1.atmosphere_depth == 70000.0
+        assert snap1.situation == Situation.FLYING
+        assert snap1.max_acceleration == pytest.approx(400000.0 / 30000.0)
+        assert snap1.available_reaction_wheel_torque.negative == Vector3(1000.0, 800.0, 500.0)
+
+        # Advance UT and verify wait_for_snapshot wakes on newer UT.
+        client.space_center.ut = 500.5
+        with client.stream_update_condition:
+            client.stream_update_condition.notify_all()
+        snap2 = tel.wait_for_snapshot(after_ut=500.0, timeout=1.0)
+        assert snap2 is not None
+        assert snap2.ut == 500.5
+        assert client.wait_calls >= 1
+    finally:
+        tel.stop()
+    assert client.compiled_streams[0].removed is True
+
+    # Graceful fallback to 29 legacy streams when compile() fails.
+    fb_client = _FakeCompiledTelemetryClient([vessel], ut=600.0)
+    fb_client.fail_compile = True
+    fb_tel = Telemetry(
+        client=fb_client,
+        vessel=vessel,
+        frame=vessel.surface_reference_frame,
+        telemetry_hz=20.0,
+    )
+    fb_tel.start()
+    try:
+        assert fb_tel._compiled_mode is False
+        assert len(fb_client.streams) == 29
+        snap = fb_tel.wait_for_snapshot(timeout=1.0)
+        assert snap is not None and snap.ut == 600.0
+    finally:
+        fb_tel.stop()
+
 

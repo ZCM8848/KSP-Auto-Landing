@@ -282,7 +282,7 @@ def test_point_at_order_and_cache_invalidation_on_frame_switch() -> None:
     assert ("reference_frame", frame_b) in ap.writes
 
 
-def test_reset_auto_pilot_modern_and_legacy() -> None:
+def test_reset_auto_pilot() -> None:
     class _ResettableAutoPilot:
         def __init__(self) -> None:
             self.engaged = True
@@ -305,15 +305,7 @@ def test_reset_auto_pilot_modern_and_legacy() -> None:
     controls.reset_auto_pilot()
     assert ap.reset_calls == 1
     assert ap.engaged is False
-
-    # Legacy AutoPilot without reset() disengages and restores surface_reference_frame.
-    legacy_vessel = FakeVessel()
-    legacy_controls = VesselControls(legacy_vessel)
-    custom_frame = object()
-    legacy_controls.apply(target_direction=(0.0, 0.0, 1.0), reference_frame=custom_frame)
-    legacy_controls.reset_auto_pilot()
-    assert legacy_vessel.auto_pilot.engaged is False
-    assert legacy_vessel.auto_pilot.reference_frame is legacy_vessel.surface_reference_frame
+    assert ap.reference_frame is None
 
 
 def test_set_reference_frame_destroyed_recovery_and_invalid_state() -> None:
@@ -362,3 +354,252 @@ def test_set_reference_frame_destroyed_recovery_and_invalid_state() -> None:
     vessel_bad.auto_pilot = ap_bad  # type: ignore[assignment]
     with pytest.raises(InvalidState, match="destroyed reference frame"):
         VesselControls(vessel_bad).apply(target_direction=(0.0, 0.0, 1.0), reference_frame=frame)
+
+
+def test_throttle_and_direction_deadbands_preserve_boundaries() -> None:
+    class _CountingControl:
+        def __init__(self) -> None:
+            self.throttle_writes: list[float] = []
+
+        @property
+        def throttle(self) -> float:
+            return self.throttle_writes[-1] if self.throttle_writes else 0.0
+
+        @throttle.setter
+        def throttle(self, value: float) -> None:
+            self.throttle_writes.append(value)
+
+    class _CountingAutoPilot:
+        def __init__(self) -> None:
+            self.engaged = True
+            self.reference_frame: object = None
+            self.up_reference: object = None
+            self.target_roll: object = None
+            self.dir_writes: list[tuple[float, float, float]] = []
+
+        @property
+        def target_direction(self) -> tuple[float, float, float]:
+            return self.dir_writes[-1]
+
+        @target_direction.setter
+        def target_direction(self, value: tuple[float, float, float]) -> None:
+            self.dir_writes.append(value)
+
+    vessel = FakeVessel()
+    ctl = _CountingControl()
+    ap = _CountingAutoPilot()
+    vessel.control = ctl  # type: ignore[assignment]
+    vessel.auto_pilot = ap  # type: ignore[assignment]
+    controls = VesselControls(vessel, throttle_deadband=1e-3, direction_deadband_deg=0.05)
+    frame = object()
+
+    controls.apply(throttle=0.5, target_direction=(0.0, 0.0, 1.0), reference_frame=frame)
+    assert len(ctl.throttle_writes) == 1
+    assert len(ap.dir_writes) == 1
+
+    # Sub-deadband jitter must be suppressed.
+    controls.apply(throttle=0.5005, target_direction=(0.0005, 0.0, 1.0), reference_frame=frame)
+    assert len(ctl.throttle_writes) == 1
+    assert len(ap.dir_writes) == 1
+
+    # Larger change writes through.
+    controls.apply(throttle=0.502, target_direction=(0.01, 0.0, 1.0), reference_frame=frame)
+    assert len(ctl.throttle_writes) == 2
+    assert len(ap.dir_writes) == 2
+
+    # Hard boundaries 0.0 and 1.0 must never be suppressed by deadband.
+    controls.apply(throttle=0.0004)
+    assert len(ctl.throttle_writes) == 3
+    controls.apply(throttle=0.0)
+    assert ctl.throttle_writes[-1] == 0.0
+    assert len(ctl.throttle_writes) == 4
+    controls.apply(throttle=0.9996)
+    assert len(ctl.throttle_writes) == 5
+    controls.apply(throttle=1.0)
+    assert ctl.throttle_writes[-1] == 1.0
+    assert len(ctl.throttle_writes) == 6
+
+
+def test_compiled_atomic_control_batching_and_fallback() -> None:
+    from collections.abc import Callable
+    from typing import Any
+
+    class _ModernAutoPilot:
+        def __init__(self) -> None:
+            self.engaged = False
+            self.reference_frame: object = None
+            self.up_reference: object = None
+            self.target_direction: object = None
+            self.target_roll: object = None
+            self.set_dir_up_calls: list[tuple[object, object, float]] = []
+
+        def set_direction_and_up(
+            self, direction: object, up: object, roll: float = 0.0
+        ) -> None:
+            self.set_dir_up_calls.append((direction, up, roll))
+            self.target_direction = direction
+            self.up_reference = up
+            self.target_roll = roll
+
+    class _FakeCompiledClient:
+        def __init__(self, *, fail_compile: bool = False) -> None:
+            self.fail_compile = fail_compile
+            self.compiled_names: list[str] = []
+            self.runs: list[tuple[str, tuple[object, ...]]] = []
+
+        def compile(self, func: Callable[..., Any]) -> str:
+            if self.fail_compile:
+                raise RuntimeError("compile unsupported")
+            self.compiled_names.append(func.__name__)
+            return func.__name__
+
+        def run(self, expr: str, *args: object) -> None:
+            self.runs.append((expr, args))
+
+    vessel = FakeVessel()
+    ap = _ModernAutoPilot()
+    vessel.auto_pilot = ap  # type: ignore[assignment]
+    client = _FakeCompiledClient()
+    controls = VesselControls(vessel, client=client)
+    frame = object()
+
+    # Initial combined command batches throttle + dir + up + roll + engage into 1 run.
+    controls.apply(
+        throttle=0.8,
+        target_direction=(0.0, 0.0, 1.0),
+        up=(1.0, 0.0, 0.0),
+        roll_angle=0.0,
+        reference_frame=frame,
+    )
+    assert len(client.runs) == 1
+    assert client.runs[0][0] == "_set_throttle_and_attitude"
+    assert client.runs[0][1][4] is True
+
+    # Steady-state throttle + direction batches into 1 run (no redundant up/roll/engage).
+    controls.apply(
+        throttle=0.75,
+        target_direction=(0.0, 0.1, 1.0),
+        up=(1.0, 0.0, 0.0),
+        roll_angle=0.0,
+        reference_frame=frame,
+    )
+    assert len(client.runs) == 2
+    assert client.runs[1][0] == "_set_throttle_and_direction"
+
+    # Attitude-only multi-field change (after frame change) uses _set_attitude.
+    controls.apply(
+        target_direction=(0.1, 0.0, 1.0),
+        up=(0.0, 1.0, 0.0),
+        roll_angle=5.0,
+        reference_frame=frame,
+    )
+    assert len(client.runs) == 3
+    assert client.runs[2][0] == "_set_attitude"
+
+    # cut_thrust() uses 1 compiled RPC.
+    controls.cut_thrust()
+    assert len(client.runs) == 4
+    assert client.runs[3][0] == "_cut_thrust"
+
+    # Compilation failure falls back cleanly to sequential writes.
+    fb_vessel = FakeVessel()
+    fb_ap = _ModernAutoPilot()
+    fb_vessel.auto_pilot = fb_ap  # type: ignore[assignment]
+    fb_client = _FakeCompiledClient(fail_compile=True)
+    fb_controls = VesselControls(fb_vessel, client=fb_client)
+    fb_controls.apply(
+        throttle=0.6,
+        target_direction=(0.0, 0.0, 1.0),
+        up=(1.0, 0.0, 0.0),
+        roll_angle=0.0,
+        reference_frame=frame,
+    )
+    assert fb_vessel.control.throttle == 0.6
+    assert len(fb_ap.set_dir_up_calls) == 1
+    assert fb_ap.engaged is True
+
+    # Omitting roll_angle must leave roll unconstrained (skip set_direction_and_up).
+    uncon_vessel = FakeVessel()
+    uncon_ap = _ModernAutoPilot()
+    uncon_vessel.auto_pilot = uncon_ap  # type: ignore[assignment]
+    VesselControls(uncon_vessel).apply(
+        target_direction=(0.0, 0.0, 1.0),
+        up=(1.0, 0.0, 0.0),
+        reference_frame=frame,
+    )
+    assert uncon_ap.set_dir_up_calls == []
+    assert uncon_ap.target_roll is None
+    assert uncon_ap.target_direction == (0.0, 0.0, 1.0)
+    assert uncon_ap.up_reference == (1.0, 0.0, 0.0)
+
+
+def test_compiled_controls_warmup_precompiles_and_avoids_flight_compile() -> None:
+    from collections.abc import Callable
+    from typing import Any
+
+    class _ModernAutoPilot:
+        def __init__(self) -> None:
+            self.engaged = False
+            self.reference_frame: object = None
+            self.up_reference: object = None
+            self.target_direction: object = None
+            self.target_roll: object = None
+
+        def set_direction_and_up(
+            self, direction: object, up: object, roll: float = 0.0
+        ) -> None:
+            del direction, up, roll
+
+    class _SpyClient:
+        def __init__(self) -> None:
+            self.compiled: list[str] = []
+            self.runs: list[str] = []
+
+        def compile(self, func: Callable[..., Any]) -> str:
+            self.compiled.append(func.__name__)
+            return func.__name__
+
+        def run(self, expr: str, *args: object) -> None:
+            del args
+            self.runs.append(expr)
+
+    vessel = FakeVessel()
+    vessel.auto_pilot = _ModernAutoPilot()  # type: ignore[assignment]
+    client = _SpyClient()
+    controls = VesselControls(vessel, client=client)
+
+    assert controls.warmup() is True
+    assert set(client.compiled) == {
+        "_set_throttle_and_direction",
+        "_cut_thrust",
+        "_set_throttle_and_attitude",
+        "_set_attitude",
+    }
+    compiled_count = len(client.compiled)
+    # Second warmup is idempotent.
+    assert controls.warmup() is True
+    assert len(client.compiled) == compiled_count
+
+    frame = object()
+    controls.apply(
+        throttle=0.7,
+        target_direction=(0.0, 0.0, 1.0),
+        up=(1.0, 0.0, 0.0),
+        roll_angle=0.0,
+        reference_frame=frame,
+    )
+    controls.apply(
+        throttle=0.6,
+        target_direction=(0.0, 0.1, 1.0),
+        up=(1.0, 0.0, 0.0),
+        roll_angle=0.0,
+        reference_frame=frame,
+    )
+    controls.cut_thrust()
+    # Zero compilations occurred during flight commands.
+    assert len(client.compiled) == compiled_count
+    assert client.runs == [
+        "_set_throttle_and_attitude",
+        "_set_throttle_and_direction",
+        "_cut_thrust",
+    ]

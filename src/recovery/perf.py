@@ -15,11 +15,13 @@ Usage::
 Section names currently emitted by the framework:
 
 * ``pace.tick`` / ``pace.sleep`` — :meth:`recovery.clock.FramePacer.tick`
-* ``io.snapshot`` — :meth:`recovery.ksp.connection.KspConnection.snapshot`
+* ``io.snapshot`` / ``io.wait_snapshot`` —
+  :meth:`recovery.ksp.connection.KspConnection.snapshot` /
+  :meth:`recovery.ksp.connection.KspConnection.wait_for_snapshot`
 * ``ctl.apply`` — :meth:`recovery.ksp.control.VesselControls.apply`
-* ``ctl.throttle`` / ``ctl.refframe`` / ``ctl.dir`` / ``ctl.up`` /
-  ``ctl.roll`` / ``ctl.engaged`` / ``ctl.engage`` — individual RPCs inside
-  ``VesselControls.apply``.
+* ``ctl.batch`` / ``ctl.attitude`` / ``ctl.throttle`` / ``ctl.refframe`` /
+  ``ctl.dir`` / ``ctl.up`` / ``ctl.roll`` / ``ctl.engaged`` / ``ctl.engage`` —
+  individual and batched RPCs inside ``VesselControls.apply``.
 """
 
 from __future__ import annotations

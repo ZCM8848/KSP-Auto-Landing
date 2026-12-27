@@ -7,26 +7,12 @@ Vessel name defaults to the KSP_VESSEL environment variable or "Booster 1".
 from __future__ import annotations
 
 import os
-import time
 
 import pytest
 
-from recovery.ksp import ConnectionManager
-from recovery.types import FlightState
+from recovery import ConnectionManager, wait_initial_snapshot
 
 pytestmark = pytest.mark.live
-
-
-def _wait_for_snapshot(
-    km: ConnectionManager, booster_id: str, timeout: float = 10.0
-) -> FlightState | None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        state = km.snapshot(booster_id)
-        if state is not None:
-            return state
-        time.sleep(0.02)
-    raise AssertionError(f"no telemetry snapshot within {timeout}s")
 
 
 def test_snapshot_control_and_abort() -> None:
@@ -34,7 +20,7 @@ def test_snapshot_control_and_abort() -> None:
     with ConnectionManager(address="127.0.0.1") as km:
         booster = km.add_booster("b1", vessel_name)
         km.start()
-        state = _wait_for_snapshot(km, "b1")
+        state = wait_initial_snapshot(booster, timeout=10.0)
         assert state is not None
         assert state.mass > 0.0
         assert state.frame is not None

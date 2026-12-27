@@ -128,6 +128,15 @@ class VesselHandle:
         """
         return self._connection.snapshot()
 
+    def wait_for_snapshot(
+        self,
+        *,
+        after_ut: float | None = None,
+        timeout: float | None = None,
+    ) -> FlightState | None:
+        """Block until a telemetry snapshot newer than *after_ut* arrives."""
+        return self._connection.wait_for_snapshot(after_ut=after_ut, timeout=timeout)
+
     @property
     def telemetry_error(self) -> BaseException | None:
         """The telemetry thread's fatal error, or ``None`` while healthy."""

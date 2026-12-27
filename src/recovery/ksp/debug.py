@@ -15,7 +15,6 @@ from typing import Any
 import krpc
 import numpy as np
 
-from .connection import connect_krpc
 from .exceptions import TargetNotRegistered, VesselNotFound
 from .reference_frames import create_target_reference_frame
 
@@ -25,6 +24,8 @@ Vec3 = tuple[float, float, float]
 RGB = tuple[float, float, float]
 Points = Sequence[Any] | np.ndarray
 
+_MIN_TRAIL_STEP_SQ = 0.01
+
 _AXIS_COLORS: dict[str, RGB] = {
     "x": (1.0, 0.0, 0.0),
     "y": (0.0, 1.0, 0.0),
@@ -33,7 +34,7 @@ _AXIS_COLORS: dict[str, RGB] = {
 
 
 def _points(positions: Points) -> list[Vec3]:
-    return [tuple(position) for position in positions]
+    return [(float(p[0]), float(p[1]), float(p[2])) for p in positions]
 
 
 class DebugConnection:
@@ -44,14 +45,8 @@ class DebugConnection:
     control connections.  Created by ``ConnectionManager.enable_debug()``.
     """
 
-    def __init__(self, *, name: str, address: str, rpc_port: int, stream_port: int) -> None:
-        self._client = connect_krpc(
-            krpc.connect,
-            name=name,
-            address=address,
-            rpc_port=rpc_port,
-            stream_port=stream_port,
-        )
+    def __init__(self, *, name: str, address: str, port: int = 50000) -> None:
+        self._client = krpc.connect(name=name, address=address, port=port)
         self._closed = False
         self._close_lock = threading.Lock()
         self._lock = threading.RLock()
@@ -162,15 +157,12 @@ class DebugMarker:
 
 
 class DebugTrajectory:
-    """A chain of line segments representing a continuous trajectory.
+    """A continuous trajectory drawn via kRPC 0.9.0 ``Polyline`` when available.
 
-    Constructed once with an initial set of *positions* (N points produce
-    N-1 kRPC ``add_line`` calls).  Subsequent calls to :meth:`update`
-    with the same number of points only adjust ``start``/``end`` on the
-    existing segments — **no new ``add_line`` RPCs are issued**.
-
-    When the point count changes the entire trajectory is rebuilt
-    (old lines removed, new lines added).
+    On kRPC >= 0.9.0 a single ``Drawing.Polyline`` is created and updated in
+    place via ``polyline.vertices = points`` (1 RPC regardless of waypoint count).
+    On legacy kRPC <= 0.8 (or fakes without ``add_polyline``), falls back to a
+    chain of ``DebugLine`` segments updated in place when the point count matches.
 
     Attributes:
         name: The key used to retrieve this trajectory from
@@ -192,53 +184,78 @@ class DebugTrajectory:
         self.name = name
         self._color = color
         self._thickness = thickness
+        self._visible = True
+        self._use_polyline = callable(getattr(client.drawing, "add_polyline", None))
+        self._polyline: Any = None
         self._lines: list[DebugLine] = []
         self.update(positions)
 
     @property
     def color(self) -> RGB:
-        """Trajectory colour; sets every segment at once."""
+        """Trajectory colour; applies to the polyline or every segment."""
         return self._color
 
     @color.setter
     def color(self, value: RGB) -> None:
         self._color = value
+        if self._polyline is not None:
+            self._polyline.color = value
+            return
         for line in self._lines:
             line.color = value
 
     @property
     def visible(self) -> bool:
-        """Whether the trajectory is visible (applied to all segments)."""
+        """Whether the trajectory is visible."""
+        if self._polyline is not None:
+            return bool(self._polyline.visible)
         return all(line.visible for line in self._lines)
 
     @visible.setter
     def visible(self, value: bool) -> None:
+        flag = bool(value)
+        self._visible = flag
+        if self._polyline is not None:
+            self._polyline.visible = flag
+            return
         for line in self._lines:
-            line.visible = value
+            line.visible = flag
 
     @property
     def thickness(self) -> float:
-        """Line thickness for all segments."""
+        """Line thickness for the polyline or all segments."""
         return self._thickness
 
     @thickness.setter
     def thickness(self, value: float) -> None:
         self._thickness = value
+        if self._polyline is not None:
+            self._polyline.thickness = value
+            return
         for line in self._lines:
             line.thickness = value
 
     def update(self, positions: Points) -> None:
         """Replace the trajectory with a new set of waypoints.
 
-        If the number of waypoints has not changed, existing line segments
-        are repositioned via :meth:`DebugLine.set_points` — zero
-        ``add_line`` RPCs.  Otherwise the trajectory is rebuilt from
-        scratch.
-
         *positions* accepts ``list[tuple]``, ``list[Vector3]``, or a 2-D
         numpy array.
         """
         points = _points(positions)
+        if self._use_polyline:
+            if len(points) < 2:
+                self.clear()
+                return
+            if self._polyline is None:
+                poly = self._client.drawing.add_polyline(points, self._frame)
+                poly.color = self._color
+                poly.thickness = self._thickness
+                if not self._visible:
+                    poly.visible = False
+                self._polyline = poly
+            else:
+                self._polyline.vertices = points
+            return
         if len(points) - 1 != len(self._lines):
             self._build(points)
             return
@@ -246,7 +263,10 @@ class DebugTrajectory:
             line.set_points(points[index], points[index + 1])
 
     def clear(self) -> None:
-        """Remove every segment from the scene."""
+        """Remove the trajectory from the scene."""
+        if self._polyline is not None:
+            self._polyline.remove()
+            self._polyline = None
         for line in self._lines:
             line.remove()
         self._lines = []
@@ -260,6 +280,8 @@ class DebugTrajectory:
             line = drawing.add_line(points[index], points[index + 1], self._frame)
             line.color = self._color
             line.thickness = self._thickness
+            if not self._visible:
+                line.visible = False
             self._lines.append(DebugLine(line))
 
 
@@ -355,26 +377,36 @@ class DebugProxy:
             self._frames[frame_name] = frame
             return frame
 
+    @property
+    def supports_polyline(self) -> bool:
+        """``True`` when the backing kRPC server provides ``Drawing.add_polyline``."""
+        return callable(getattr(self._client.drawing, "add_polyline", None))
+
     def reference_frame(self, *, frame_name: str = "target", length: float = 10.0) -> DebugMarker:
         """Draw the three axes of *frame_name* as red (x), green (y), and
         blue (z) lines of length *length* originating at the frame's origin.
 
-        Returns a :class:`DebugMarker` whose :meth:`~DebugMarker.clear`
-        removes all three axes.
+        Uses kRPC 0.9.0 ``Drawing.add_axes`` (1 RPC) when available, falling
+        back to three ``add_line`` calls on older servers.
         """
         # frame lookup + drawable creation + registration must be atomic with
         # respect to clear_all(): a drawable appended outside the lock could be
         # orphaned (never cleared) if clear_all() empties _owned in between.
         with self._lock:
             frame = self._frame(frame_name)
-            origin = (0.0, 0.0, 0.0)
-            ends: list[Vec3] = [(length, 0.0, 0.0), (0.0, length, 0.0), (0.0, 0.0, length)]
-            lines = [
-                DebugLine(self._client.drawing.add_line(origin, end, frame)) for end in ends
-            ]
-            for line, axis in zip(lines, "xyz", strict=True):
-                line.color = _AXIS_COLORS[axis]
-                line.thickness = 0.1
+            add_axes = getattr(self._client.drawing, "add_axes", None)
+            if callable(add_axes):
+                raw_lines = add_axes(frame, length=length)
+                lines = [DebugLine(line) for line in raw_lines]
+            else:
+                origin = (0.0, 0.0, 0.0)
+                ends: list[Vec3] = [(length, 0.0, 0.0), (0.0, length, 0.0), (0.0, 0.0, length)]
+                lines = [
+                    DebugLine(self._client.drawing.add_line(origin, end, frame)) for end in ends
+                ]
+                for line, axis in zip(lines, "xyz", strict=True):
+                    line.color = _AXIS_COLORS[axis]
+                    line.thickness = 0.1
             marker = DebugMarker(lines)
             self._owned.append(marker)
         return marker
@@ -502,6 +534,7 @@ class AsyncDebugDrawer:
         frame_name: str = "target",
         axis_length: float = 15.0,
         max_plan_points: int = 12,
+        max_trail_points: int = 500,
         plan_color: RGB = (0.0, 1.0, 0.3),
         trail_color: RGB = (0.2, 0.8, 1.0),
     ) -> None:
@@ -509,6 +542,7 @@ class AsyncDebugDrawer:
         self._frame_name = frame_name
         self._axis_length = float(axis_length)
         self._max_plan_points = max(int(max_plan_points), 2)
+        self._max_trail_points = max(int(max_trail_points), 2)
         self._plan_color = plan_color
         self._trail_color = trail_color
         self._cond = threading.Condition(threading.Lock())
@@ -516,6 +550,7 @@ class AsyncDebugDrawer:
         self._plan_pts: np.ndarray | None = None
         self._plan_dirty = False
         self._trail_queue: list[Vec3] = []
+        self._trail_pts: list[Vec3] = []
         self._last_trail_pt: Vec3 | None = None
         self._thread: threading.Thread | None = None
 
@@ -567,6 +602,42 @@ class AsyncDebugDrawer:
         if thread is not None:
             thread.join(timeout=1.5)
 
+    def _append_trail_points(self, trail_pts: list[Vec3]) -> None:
+        if not self._debug.supports_polyline:
+            for pt in trail_pts:
+                if self._last_trail_pt is not None:
+                    self._debug.line(
+                        self._last_trail_pt,
+                        pt,
+                        frame_name=self._frame_name,
+                        color=self._trail_color,
+                        thickness=0.25,
+                    )
+                self._last_trail_pt = pt
+            return
+        updated = False
+        for pt in trail_pts:
+            if self._last_trail_pt is not None:
+                dx = pt[0] - self._last_trail_pt[0]
+                dy = pt[1] - self._last_trail_pt[1]
+                dz = pt[2] - self._last_trail_pt[2]
+                if dx * dx + dy * dy + dz * dz < _MIN_TRAIL_STEP_SQ:
+                    continue
+            self._trail_pts.append(pt)
+            self._last_trail_pt = pt
+            updated = True
+        if len(self._trail_pts) > self._max_trail_points:
+            idx = np.linspace(0, len(self._trail_pts) - 1, self._max_trail_points, dtype=int)
+            self._trail_pts = [self._trail_pts[int(i)] for i in idx]
+        if updated and len(self._trail_pts) >= 2:
+            self._debug.trajectory(
+                self._trail_pts,
+                name="trail",
+                frame_name=self._frame_name,
+                color=self._trail_color,
+                thickness=0.25,
+            )
+
     def _run(self) -> None:
         while True:
             with self._cond:
@@ -589,16 +660,8 @@ class AsyncDebugDrawer:
                         color=self._plan_color,
                         thickness=0.35,
                     )
-                for pt in trail_pts:
-                    if self._last_trail_pt is not None:
-                        self._debug.line(
-                            self._last_trail_pt,
-                            pt,
-                            frame_name=self._frame_name,
-                            color=self._trail_color,
-                            thickness=0.25,
-                        )
-                    self._last_trail_pt = pt
+                if trail_pts:
+                    self._append_trail_points(trail_pts)
             except Exception as exc:
                 if not self._stop:
                     logger.warning("debug drawing thread stopped after error: %s", exc)

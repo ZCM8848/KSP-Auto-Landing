@@ -41,8 +41,7 @@ class ConnectionManager:
 
     Keyword Args:
         address: kRPC server hostname / IP.
-        rpc_port: kRPC RPC port.
-        stream_port: kRPC stream port.
+        port: kRPC server port (default 50000).
         telemetry_hz: Default snapshot rate for boosters that don't
             specify their own.
     """
@@ -51,13 +50,11 @@ class ConnectionManager:
         self,
         *,
         address: str = "127.0.0.1",
-        rpc_port: int = 50000,
-        stream_port: int = 50001,
+        port: int = 50000,
         telemetry_hz: float = 20.0,
     ) -> None:
         self._address = address
-        self._rpc_port = rpc_port
-        self._stream_port = stream_port
+        self._port = port
         self._telemetry_hz = telemetry_hz
         self._boosters: dict[str, VesselHandle] = {}
         self._debug: DebugConnection | None = None
@@ -103,8 +100,7 @@ class ConnectionManager:
             connection = KspConnection(
                 name=f"recovery-{booster_id}",
                 address=self._address,
-                rpc_port=self._rpc_port,
-                stream_port=self._stream_port,
+                port=self._port,
                 telemetry_hz=telemetry_hz if telemetry_hz is not None else self._telemetry_hz,
             )
             try:
@@ -147,8 +143,7 @@ class ConnectionManager:
             connection = KspConnection(
                 name=f"recovery-{booster_id}",
                 address=self._address,
-                rpc_port=self._rpc_port,
-                stream_port=self._stream_port,
+                port=self._port,
                 telemetry_hz=telemetry_hz if telemetry_hz is not None else self._telemetry_hz,
             )
             try:
@@ -235,8 +230,7 @@ class ConnectionManager:
             self._debug = DebugConnection(
                 name="recovery-debug",
                 address=self._address,
-                rpc_port=self._rpc_port,
-                stream_port=self._stream_port,
+                port=self._port,
             )
 
     def disable_debug(self) -> None:
