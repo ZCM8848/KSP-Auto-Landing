@@ -1,6 +1,10 @@
+import time
+
+import numpy as np
 import pytest
 
 from recovery.ksp import ConnectionManager
+from recovery.ksp.debug import AsyncDebugDrawer
 from tests.fakes import FakeClient, FakeVessel
 
 
@@ -28,6 +32,7 @@ def test_reference_frame_axes(monkeypatch: pytest.MonkeyPatch) -> None:
         km.register_target("b1", lon=-74.473, lat=-0.185)
         km.enable_debug()
         marker = km.vessel("b1").debug.reference_frame(frame_name="target", length=10.0)
+        assert client.drawing.axes_calls == 1
         assert len(client.drawing.lines) == 3
         colors = {line.color for line in client.drawing.lines}
         assert colors == {(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)}
@@ -44,22 +49,24 @@ def test_trajectory_create_update_clear(monkeypatch: pytest.MonkeyPatch) -> None
         proxy = booster.debug
         traj = proxy.trajectory([(0, 0, 0), (1, 1, 1), (2, 2, 2), (3, 3, 3)], name="predicted")
         assert traj is not None
-        assert len(client.drawing.lines) == 3
+        assert len(client.drawing.polylines) == 1
+        poly = client.drawing.polylines[0]
         proxy.trajectory([(0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 0, 0)], name="predicted")
-        assert len(client.drawing.lines) == 3
+        assert len(client.drawing.polylines) == 1
+        assert poly.vertex_updates == 1
         assert proxy.get_trajectory("predicted") is traj
         assert proxy.trajectories == {"predicted": traj}
+        # Changing waypoint count updates the single polyline in place.
         proxy.trajectory([(0, 0, 0), (5, 5, 5)], name="predicted")
-        live = [line for line in client.drawing.lines if not line.removed]
-        assert len(live) == 1
+        assert len(client.drawing.polylines) == 1
+        assert poly.vertex_updates == 2
+        assert poly.vertices == [(0.0, 0.0, 0.0), (5.0, 5.0, 5.0)]
         proxy.clear("predicted")
-        assert [line for line in client.drawing.lines if not line.removed] == []
+        assert poly.removed is True
         assert proxy.get_trajectory("predicted") is None
 
 
 def test_trajectory_numpy_input(monkeypatch: pytest.MonkeyPatch) -> None:
-    import numpy as np
-
     client = _connect(monkeypatch, FakeVessel(name="Booster 1"))
     with ConnectionManager() as km:
         booster = km.add_booster("b1", "Booster 1")
@@ -67,9 +74,12 @@ def test_trajectory_numpy_input(monkeypatch: pytest.MonkeyPatch) -> None:
         km.enable_debug()
         points = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
         booster.debug.trajectory(points, name="t")
-        lines = [line for line in client.drawing.lines if not line.removed]
-        assert len(lines) == 2
-        assert lines[0].start == (0.0, 0.0, 0.0)
+        assert len(client.drawing.polylines) == 1
+        assert client.drawing.polylines[0].vertices == [
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (2.0, 0.0, 0.0),
+        ]
 
 
 def test_direction_and_line(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -99,6 +109,7 @@ def test_clear_all(monkeypatch: pytest.MonkeyPatch) -> None:
         proxy.trajectory([(0, 0, 0), (1, 1, 1), (2, 2, 2)], name="t")
         proxy.clear_all()
         assert all(line.removed for line in client.drawing.lines)
+        assert all(poly.removed for poly in client.drawing.polylines)
         assert proxy.trajectories == {}
 
 
@@ -138,80 +149,20 @@ def test_vessel_surface_orbital_frames(monkeypatch: pytest.MonkeyPatch) -> None:
         for name in ("vessel", "surface", "orbital"):
             marker = proxy.reference_frame(frame_name=name, length=10.0)
             marker.clear()
+        assert client.drawing.axes_calls == 3
         assert all(line.removed for line in client.drawing.lines)
 
 
-def test_modern_add_axes_and_polyline_trajectory(monkeypatch: pytest.MonkeyPatch) -> None:
-    import time
-
-    from recovery.ksp.debug import AsyncDebugDrawer
-    from tests.fakes import FakeLine
-
-    class _FakePolyline:
-        def __init__(self, vertices: list[tuple[float, float, float]], frame: object) -> None:
-            self.vertices = vertices
-            self.frame = frame
-            self.color: tuple[float, float, float] = (1.0, 1.0, 1.0)
-            self.thickness = 0.1
-            self.visible = True
-            self.removed = False
-            self.vertex_updates = 0
-
-        def __setattr__(self, name: str, value: object) -> None:
-            if name == "vertices" and hasattr(self, "vertices"):
-                object.__setattr__(self, "vertex_updates", self.vertex_updates + 1)
-            object.__setattr__(self, name, value)
-
-        def remove(self) -> None:
-            self.removed = True
-
-    class _FakeModernDrawing:
-        def __init__(self) -> None:
-            self.lines: list[FakeLine] = []
-            self.polylines: list[_FakePolyline] = []
-            self.axes_calls = 0
-
-        def add_axes(self, frame: object, *, length: float = 10.0) -> list[FakeLine]:
-            self.axes_calls += 1
-            created = [
-                FakeLine((0.0, 0.0, 0.0), (length, 0.0, 0.0), frame),
-                FakeLine((0.0, 0.0, 0.0), (0.0, length, 0.0), frame),
-                FakeLine((0.0, 0.0, 0.0), (0.0, 0.0, length), frame),
-            ]
-            self.lines.extend(created)
-            return created
-
-        def add_polyline(
-            self, vertices: list[tuple[float, float, float]], frame: object
-        ) -> _FakePolyline:
-            poly = _FakePolyline(vertices, frame)
-            self.polylines.append(poly)
-            return poly
-
-    vessel = FakeVessel(name="Booster 1")
-    client = _connect(monkeypatch, vessel)
-    modern = _FakeModernDrawing()
-    client.drawing = modern  # type: ignore[assignment]
-
+def test_polyline_properties_and_async_debug_drawer(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _connect(monkeypatch, FakeVessel(name="Booster 1"))
     with ConnectionManager() as km:
         booster = km.add_booster("b1", "Booster 1")
         km.register_target("b1", lon=-74.473, lat=-0.185)
         km.enable_debug()
         proxy = booster.debug
-        assert proxy.supports_polyline is True
-
-        marker = proxy.reference_frame(frame_name="target", length=15.0)
-        assert modern.axes_calls == 1
-        marker.clear()
-        assert all(line.removed for line in modern.lines)
 
         traj = proxy.trajectory([(0, 0, 0), (1, 1, 1), (2, 2, 2)], name="plan")
-        assert len(modern.polylines) == 1
-        poly = modern.polylines[0]
-        # Changing waypoint count still updates the single polyline in place.
-        proxy.trajectory([(0, 0, 0), (5, 5, 5)], name="plan")
-        assert len(modern.polylines) == 1
-        assert poly.vertex_updates == 1
+        poly = client.drawing.polylines[0]
         traj.color = (1.0, 0.0, 0.0)
         traj.thickness = 0.5
         traj.visible = False
@@ -226,10 +177,11 @@ def test_modern_add_axes_and_polyline_trajectory(monkeypatch: pytest.MonkeyPatch
             for k in range(8):
                 drawer.submit_trail((float(k), 0.0, float(k)))
             deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and not modern.polylines[1:]:
+            while time.monotonic() < deadline and not client.drawing.polylines[1:]:
                 time.sleep(0.01)
             time.sleep(0.05)
-        assert len(modern.polylines) == 2
-        trail_poly = modern.polylines[1]
+        assert client.drawing.axes_calls == 1
+        assert len(client.drawing.polylines) == 2
+        trail_poly = client.drawing.polylines[1]
         assert len(trail_poly.vertices) <= 4
         assert trail_poly.vertices[-1] == (7.0, 0.0, 7.0)

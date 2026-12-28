@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from typing import Any
+from typing import Any, cast
 
 from .perf import PROFILER
 from .types import FlightState
@@ -35,13 +35,13 @@ def wait_initial_snapshot(
             raise RuntimeError(f"telemetry failed while waiting for snapshot: {err}")
         if callable(wait_fn):
             rem = min(max(deadline - time.monotonic(), 0.0), 0.1)
-            snap: FlightState | None = wait_fn(timeout=rem)
+            snap = cast(FlightState | None, wait_fn(timeout=rem))
             if snap is not None:
                 return snap
             continue
-        snap = handle.snapshot()
-        if snap is not None:
-            return snap
+        polled = cast(FlightState | None, handle.snapshot())
+        if polled is not None:
+            return polled
         time.sleep(0.02)
     raise RuntimeError(f"no telemetry snapshot received within {float(timeout):.1f} s")
 
@@ -169,15 +169,14 @@ class FramePacer:
         wait_fn = getattr(handle, "wait_for_snapshot", None)
         if not callable(wait_fn):
             self.tick()
-            snap: FlightState | None = handle.snapshot()
-            return snap
+            return cast(FlightState | None, handle.snapshot())
         if self._prev is not None:
             rem_period = self.period - (time.monotonic() - self._prev)
             if rem_period > 0.0:
                 with PROFILER.section("pace.sleep"):
                     time.sleep(rem_period)
         wait_timeout = min(max(self.period, 0.02), float(max_wait))
-        snap = wait_fn(after_ut=after_ut, timeout=wait_timeout)
+        snap = cast(FlightState | None, wait_fn(after_ut=after_ut, timeout=wait_timeout))
         if snap is not None:
             self._prev = time.monotonic()
         return snap

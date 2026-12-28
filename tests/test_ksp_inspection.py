@@ -101,7 +101,11 @@ def test_async_debug_drawer_draws_and_stops(monkeypatch: pytest.MonkeyPatch) -> 
             drawer.submit_trail((0.0, 0.0, 0.0))
             drawer.submit_trail((1.0, 0.0, 1.0))
             deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and len(client.drawing.lines) < 7:
+            while time.monotonic() < deadline and len(client.drawing.polylines) < 2:
                 time.sleep(0.01)
-        # 3 frame axes + 3 plan segments (4 downsampled points) + 1 trail segment.
-        assert len(client.drawing.lines) >= 7
+        # 3 frame axis lines (add_axes) + 2 polylines (plan + trail).
+        assert client.drawing.axes_calls == 1
+        assert len(client.drawing.lines) == 3
+        assert len(client.drawing.polylines) == 2
+        assert len(client.drawing.polylines[0].vertices) == 4
+        assert len(client.drawing.polylines[1].vertices) == 2

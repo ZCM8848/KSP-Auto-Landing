@@ -1,6 +1,6 @@
 # KSP-Auto-Landing
 
-Extensible multi-booster kRPC rocket recovery framework for Kerbal Space Program (`ksp-auto-landing`, package `recovery`). Requires Python **>= 3.12** and uses a `src/` layout.
+Extensible multi-booster kRPC rocket recovery framework for Kerbal Space Program (`ksp-auto-landing`, package `recovery`). Requires Python **>= 3.12** and kRPC **>= 0.9.0**, and uses a `src/` layout.
 
 ## Architecture
 

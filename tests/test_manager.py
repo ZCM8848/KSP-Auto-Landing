@@ -82,20 +82,24 @@ def test_telemetry_first_frame_without_waiting_interval(
     assert client.closed is True
 
 
-def test_telemetry_paces_via_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The telemetry loop paces with ``time.sleep(interval)``."""
+def test_telemetry_waits_for_stream_updates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The telemetry loop uses event-driven ``wait_for_stream_update``."""
+    import threading
+
     from recovery.ksp.telemetry import Telemetry
 
     vessel = FakeVessel(name="Booster 1")
     client = FakeClient([vessel])
     real_sleep = time.sleep
-    slept: list[float] = []
+    main_tid = threading.get_ident()
+    tel_sleeps: list[float] = []
 
-    def fake_sleep(seconds: float) -> None:
-        slept.append(seconds)
+    def spy_sleep(seconds: float) -> None:
+        if threading.get_ident() != main_tid:
+            tel_sleeps.append(seconds)
         real_sleep(seconds)
 
-    monkeypatch.setattr("recovery.ksp.telemetry.time.sleep", fake_sleep)
+    monkeypatch.setattr("recovery.ksp.telemetry.time.sleep", spy_sleep)
     tel = Telemetry(
         client=client,
         vessel=vessel,
@@ -103,13 +107,10 @@ def test_telemetry_paces_via_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
         telemetry_hz=50.0,
     )
     tel.start()
-    time.sleep(0.05)  # let the loop run a few iterations
+    real_sleep(0.05)
     tel.stop()
-    # The test thread's own 0.05s sleep is also recorded; filter to the
-    # telemetry interval the loop must pace with.
-    paced = [s for s in slept if s == pytest.approx(1.0 / 50.0)]
-    assert paced, "telemetry loop never paced via time.sleep"
-    assert all(s == pytest.approx(1.0 / 50.0) for s in paced)
+    assert client.wait_calls >= 1
+    assert tel_sleeps == []
 
 
 def test_unknown_vessel_raises_and_closes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -216,7 +217,7 @@ def test_abort_all_returns_failed_ids(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_connection_manager_uses_single_port(monkeypatch: pytest.MonkeyPatch) -> None:
-    """ConnectionManager connects with kRPC >= 0.8 single ``port`` signature."""
+    """ConnectionManager connects with kRPC >= 0.9 single ``port`` signature."""
     seen: list[dict[str, object]] = []
     client = FakeClient([FakeVessel(name="Booster 1")])
 
@@ -244,9 +245,9 @@ def test_connection_start_precompiles_controls(monkeypatch: pytest.MonkeyPatch) 
     warmed: list[int] = []
     orig_warmup = VesselControls.warmup
 
-    def spy_warmup(self: VesselControls) -> bool:
+    def spy_warmup(self: VesselControls) -> None:
         warmed.append(1)
-        return orig_warmup(self)
+        orig_warmup(self)
 
     monkeypatch.setattr(VesselControls, "warmup", spy_warmup)
     monkeypatch.setattr("recovery.ksp.connection.krpc.connect", lambda **kw: client)
@@ -390,49 +391,8 @@ def test_retarget_at_runtime_rebuilds_frame_and_telemetry(
 def test_compiled_nested_tuple_telemetry_and_wait_for_snapshot() -> None:
     from recovery.ksp.telemetry import Telemetry
 
-    class _FakeCompiledStream:
-        def __init__(self, fn: Callable[[], Any]) -> None:
-            self._fn = fn
-            self.rate = 0.0
-            self.removed = False
-
-        def __call__(self) -> Any:
-            return self._fn()
-
-        def remove(self) -> None:
-            self.removed = True
-
-    class _FakeCompiledTelemetryClient(FakeClient):
-        def __init__(self, vessels: list[FakeVessel], *, ut: float = 100.0) -> None:
-            super().__init__(vessels, ut=ut)
-            self.compile_calls = 0
-            self.compiled_streams: list[_FakeCompiledStream] = []
-            self.wait_calls = 0
-            self.fail_compile = False
-
-        def compile(self, func: Callable[..., Any]) -> Callable[..., Any]:
-            self.compile_calls += 1
-            if self.fail_compile:
-                raise RuntimeError("compile unsupported")
-            return func
-
-        def run(self, expr: Callable[..., Any], *args: Any) -> Any:
-            return expr(*args)
-
-        def add_stream(self, func: Callable[..., Any], *args: Any) -> Any:
-            if not args and self.compile_calls > 0 and not self.fail_compile:
-                stream = _FakeCompiledStream(func)
-                self.compiled_streams.append(stream)
-                return stream
-            return super().add_stream(func, *args)
-
-        def wait_for_stream_update(self, timeout: float | None = None) -> bool:
-            self.wait_calls += 1
-            self.stream_update_condition.wait(timeout=min(timeout or 0.01, 0.01))
-            return True
-
     vessel = FakeVessel(name="Booster 1")
-    client = _FakeCompiledTelemetryClient([vessel], ut=500.0)
+    client = FakeClient([vessel], ut=500.0)
     tel = Telemetry(
         client=client,
         vessel=vessel,
@@ -441,9 +401,8 @@ def test_compiled_nested_tuple_telemetry_and_wait_for_snapshot() -> None:
     )
     tel.start()
     try:
-        assert len(client.compiled_streams) == 1
-        assert client.compiled_streams[0].rate == 40.0
-        assert tel._compiled_mode is True
+        assert len(client.streams) == 1
+        assert client.streams[0].rate == 40.0
         snap1 = tel.wait_for_snapshot(timeout=1.0)
         assert snap1 is not None
         assert snap1.ut == 500.0
@@ -463,24 +422,6 @@ def test_compiled_nested_tuple_telemetry_and_wait_for_snapshot() -> None:
         assert client.wait_calls >= 1
     finally:
         tel.stop()
-    assert client.compiled_streams[0].removed is True
-
-    # Graceful fallback to 29 legacy streams when compile() fails.
-    fb_client = _FakeCompiledTelemetryClient([vessel], ut=600.0)
-    fb_client.fail_compile = True
-    fb_tel = Telemetry(
-        client=fb_client,
-        vessel=vessel,
-        frame=vessel.surface_reference_frame,
-        telemetry_hz=20.0,
-    )
-    fb_tel.start()
-    try:
-        assert fb_tel._compiled_mode is False
-        assert len(fb_client.streams) == 29
-        snap = fb_tel.wait_for_snapshot(timeout=1.0)
-        assert snap is not None and snap.ut == 600.0
-    finally:
-        fb_tel.stop()
+    assert client.streams[0].removed is True
 
 

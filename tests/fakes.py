@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-import time
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
@@ -20,6 +19,11 @@ class FakeAutoPilot:
         self.target_roll: float | None = None
         self.target_smoothing_time = 0.0
         self.pitch_yaw_attenuation_angle = 1.0
+
+    def set_direction_and_up(self, direction: Vector, up: Vector, roll: float = 0.0) -> None:
+        self.target_direction = direction
+        self.up_reference = up
+        self.target_roll = roll
 
     def reset(self) -> None:
         self.engaged = False
@@ -220,9 +224,34 @@ class FakeLine:
         self.removed = True
 
 
+class FakePolyline:
+    def __init__(self, vertices: list[Vector], frame: Any) -> None:
+        self._vertices = list(vertices)
+        self.frame = frame
+        self.visible = True
+        self.color: Vector = (1.0, 1.0, 1.0)
+        self.thickness = 0.1
+        self.removed = False
+        self.vertex_updates = 0
+
+    @property
+    def vertices(self) -> list[Vector]:
+        return self._vertices
+
+    @vertices.setter
+    def vertices(self, value: list[Vector]) -> None:
+        self._vertices = list(value)
+        self.vertex_updates += 1
+
+    def remove(self) -> None:
+        self.removed = True
+
+
 class FakeDrawing:
     def __init__(self) -> None:
         self.lines: list[FakeLine] = []
+        self.polylines: list[FakePolyline] = []
+        self.axes_calls = 0
 
     def add_line(self, start: Vector, end: Vector, frame: Any, *, visible: bool = True) -> FakeLine:
         line = FakeLine(start, end, frame)
@@ -238,6 +267,29 @@ class FakeDrawing:
         self.lines.append(line)
         return line
 
+    def add_axes(self, frame: Any, *, length: float = 10.0) -> list[FakeLine]:
+        self.axes_calls += 1
+        specs: tuple[tuple[Vector, Vector], ...] = (
+            ((length, 0.0, 0.0), (1.0, 0.0, 0.0)),
+            ((0.0, length, 0.0), (0.0, 1.0, 0.0)),
+            ((0.0, 0.0, length), (0.0, 0.0, 1.0)),
+        )
+        created: list[FakeLine] = []
+        for end, color in specs:
+            line = FakeLine((0.0, 0.0, 0.0), end, frame)
+            line.color = color
+            created.append(line)
+        self.lines.extend(created)
+        return created
+
+    def add_polyline(
+        self, vertices: list[Vector], frame: Any, *, visible: bool = True
+    ) -> FakePolyline:
+        poly = FakePolyline(vertices, frame)
+        poly.visible = visible
+        self.polylines.append(poly)
+        return poly
+
 
 class FakeClient:
     def __init__(self, vessels: list[FakeVessel], *, ut: float = 1000.0) -> None:
@@ -245,8 +297,18 @@ class FakeClient:
         self.drawing = FakeDrawing()
         self.stream_update_condition = threading.Condition()
         self.streams: list[FakeStream] = []
+        self.compiled_funcs: list[str] = []
+        self.run_calls: list[tuple[str, tuple[Any, ...]]] = []
+        self.wait_calls = 0
         self.closed = False
-        self._pending = threading.Event()
+
+    def compile(self, func: Callable[..., Any]) -> Callable[..., Any]:
+        self.compiled_funcs.append(func.__name__)
+        return func
+
+    def run(self, expr: Callable[..., Any], *args: Any) -> Any:
+        self.run_calls.append((expr.__name__, args))
+        return expr(*args)
 
     def add_stream(self, func: Callable[..., Any], *args: Any) -> FakeStream:
         stream = FakeStream(lambda: func(*args))
@@ -254,11 +316,9 @@ class FakeClient:
         return stream
 
     def wait_for_stream_update(self, timeout: float | None = None) -> bool:
-        if self._pending.is_set():
-            self._pending.clear()
-            return True
-        time.sleep(min(timeout or 0.01, 0.01))
-        return False
+        self.wait_calls += 1
+        wait_s = 0.01 if timeout is None else min(timeout, 0.01)
+        return self.stream_update_condition.wait(timeout=wait_s)
 
     def close(self) -> None:
         self.closed = True

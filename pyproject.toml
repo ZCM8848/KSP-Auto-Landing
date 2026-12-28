@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Extensible multi-booster kRPC rocket recovery framework"
 requires-python = ">=3.12"
 dependencies = [
-    "krpc>=0.8",
+    "krpc>=0.9",
     "numpy",
     "scipy",
     "numba",

@@ -109,9 +109,9 @@ def test_debug_proxy_lazy_init_is_singleton(monkeypatch: pytest.MonkeyPatch) -> 
 def test_start_concurrent_registers_streams_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Concurrent ``start()`` calls must launch the telemetry thread once.
 
-    Each ``Telemetry._register_streams`` call appends 29 streams to the
+    Each ``Telemetry._register_stream`` call appends 1 compiled stream to the
     client; an un-locked ``_started`` check lets two threads both pass and
-    register a second telemetry (streams count doubles).
+    register a second telemetry stream.
     """
     vessel = FakeVessel(name="Booster 1")
     client = _connect(monkeypatch, vessel)
@@ -121,7 +121,7 @@ def test_start_concurrent_registers_streams_once(monkeypatch: pytest.MonkeyPatch
 
     _run_threads(4, km.start)
 
-    assert len(client.streams) == 29, (
+    assert len(client.streams) == 1, (
         f"telemetry streams={len(client.streams)}; a duplicate start doubles them"
     )
     km.close()
@@ -179,16 +179,16 @@ def test_drawable_registration_atomic_with_clear_all(
     km.enable_debug()
     proxy = handle.debug
 
-    # Widen the window: hold the draw inside add_line so clear_all() can run
+    # Widen the window: hold the draw inside add_axes so clear_all() can run
     # and replace _owned while the drawable is still being created.
     drawing = client.drawing
-    real_add_line = drawing.add_line
+    real_add_axes = drawing.add_axes
 
-    def slow_add_line(*args: Any, **kwargs: Any) -> Any:
+    def slow_add_axes(*args: Any, **kwargs: Any) -> Any:
         time.sleep(0.02)
-        return real_add_line(*args, **kwargs)
+        return real_add_axes(*args, **kwargs)
 
-    monkeypatch.setattr(drawing, "add_line", slow_add_line)
+    monkeypatch.setattr(drawing, "add_axes", slow_add_axes)
 
     barrier = threading.Barrier(2)
     created: list[Any] = []
@@ -218,28 +218,28 @@ def test_drawable_registration_atomic_with_clear_all(
     km.close()
 
 
-def test_telemetry_stop_skips_remove_if_thread_stuck() -> None:
+def test_telemetry_stop_skips_remove_if_thread_stuck(monkeypatch: pytest.MonkeyPatch) -> None:
     from recovery.ksp.telemetry import Telemetry
 
     release = threading.Event()
 
     class BlockingStream:
         def __init__(self) -> None:
+            self.rate = 0.0
             self.removed = False
 
         def remove(self) -> None:
             self.removed = True
 
-        def __call__(self) -> tuple[float, float, float]:
+        def __call__(self) -> Any:
             release.wait(5.0)
-            return (1.0, 2.0, 3.0)
+            return None
 
     client = FakeClient([FakeVessel(name="Booster 1")])
     vessel = client.space_center.vessels[0]
-    telemetry = Telemetry(client=client, vessel=vessel, frame=object(), telemetry_hz=20.0)
-    telemetry._register_streams()  # 真实完整注册（FakeClient 流）
     stream = BlockingStream()
-    telemetry._streams.append(("block", stream))  # 追加一个阻塞流，卡住 _build_snapshot
+    monkeypatch.setattr(client, "add_stream", lambda *args, **kwargs: stream)
+    telemetry = Telemetry(client=client, vessel=vessel, frame=object(), telemetry_hz=20.0)
 
     telemetry.start()
     time.sleep(0.2)
